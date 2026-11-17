@@ -245,3 +245,13 @@ HGM_TEST(transport, sequential_connections_are_handled) {
   }
   listener.close();
 }
+
+HGM_TEST(transport, a_second_listener_cannot_take_a_listening_port) {
+  Listener first;
+  HGM_CHECK(first.bind_and_listen(Endpoint{"127.0.0.1", 0}).ok());
+  Listener second;
+  // Two coordinators must never share one listening port: the second bind fails.
+  HGM_CHECK(!second.bind_and_listen(Endpoint{"127.0.0.1", first.port()}).ok());
+  second.close();
+  first.close();
+}

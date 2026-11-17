@@ -261,7 +261,9 @@ Status Listener::bind_and_listen(const Endpoint& endpoint, std::uint32_t backlog
     if (handle == kInvalidNative) continue;
     const int reuse = 1;
 #if defined(_WIN32)
-    static_cast<void>(::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR,
+    // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+    // listening; exclusive use makes that second bind fail instead.
+    static_cast<void>(::setsockopt(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                                    reinterpret_cast<const char*>(&reuse), sizeof(reuse)));
 #else
     static_cast<void>(::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)));

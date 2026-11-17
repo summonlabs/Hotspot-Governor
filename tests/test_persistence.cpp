@@ -1,11 +1,13 @@
 // Durability: journal, crash-safe store, recovery and corruption handling.
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "hgm/byteio.hpp"
@@ -423,5 +425,37 @@ HGM_TEST(persistence, journal_epoch_advance_is_replayed) {
   Result<RecoveredState> recovered = store.recover();
   HGM_CHECK(recovered.ok());
   HGM_CHECK(recovered.value().recovered);
+  store.close();
+}
+
+HGM_TEST(persistence, a_commit_waits_for_a_reader_of_the_snapshot_to_close) {
+  TempDir dir("snapshot-reader");
+  StoreConfig config;
+  config.directory = dir.path;
+  Store store(config);
+  HGM_CHECK(store.open().ok());
+  HGM_CHECK(store.commit(sample_state(BootId::from(3), CoordinatorEpoch::from(2), 5), {}).ok());
+  bool reader_opened = false;
+  bool committed = false;
+  {
+    // Another tool reading the store (an inspection, a scan) holds the snapshot
+    // open while the next commit replaces it, and closes it shortly after.
+    std::ifstream reader(store.snapshot_path(), std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread writer([&store, &committed] {
+      committed = store.commit(sample_state(BootId::from(3), CoordinatorEpoch::from(2), 6), {}).ok();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    writer.join();
+  }
+  HGM_CHECK(reader_opened);
+  // The commit is not lost because a reader had the snapshot open for a moment.
+  HGM_CHECK(committed);
+  Result<RecoveredState> recovered = store.recover();
+  HGM_CHECK(recovered.ok());
+  if (recovered.ok()) {
+    HGM_CHECK_EQ(recovered.value().state.evaluations, static_cast<std::uint64_t>(6));
+  }
   store.close();
 }

@@ -145,9 +145,26 @@ Status fsync_file(const std::filesystem::path& path) {
 
 Status atomic_replace(const std::filesystem::path& from, const std::filesystem::path& to) {
 #if defined(_WIN32)
-  if (::MoveFileExW(from.c_str(), to.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-    return Status::failure(ErrorCode::PersistenceIoError, "atomic replace failed");
+  // While a reader has the destination open (an inspection, an antivirus or
+  // indexing scan) the replacement fails until the reader closes the file, so
+  // it is retried for a bounded time (about 2 s) instead of failing the write.
+  // A directory in the way is not transient and fails at once.
+  for (int attempt = 0;; ++attempt) {
+    if (::MoveFileExW(from.c_str(), to.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+      break;
+    }
+    const DWORD code = ::GetLastError();
+    const DWORD attributes = ::GetFileAttributesW(to.c_str());
+    const bool directory =
+        attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool transient = (code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION ||
+                            code == ERROR_LOCK_VIOLATION) &&
+                           !directory;
+    if (!transient || attempt >= 100) {
+      return Status::failure(ErrorCode::PersistenceIoError, "atomic replace failed");
+    }
+    ::Sleep(20);
   }
 #else
   if (::rename(from.c_str(), to.c_str()) != 0) {

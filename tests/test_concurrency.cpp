@@ -109,20 +109,28 @@ HGM_TEST(concurrency, evaluation_races_with_admission_without_corruption) {
   fixture.start();
   fixture.fabric.rebuild(fixture.now, 5);
   std::atomic<bool> stop{false};
+  std::atomic<bool> evaluator_running{false};
   std::atomic<int> evaluations{0};
 
+  // The evaluator evaluates at least once, and the publishers start only once it
+  // is running. Otherwise a late-scheduled evaluator could find stop already set
+  // after the publishers had finished, and no evaluation would race with them.
   std::thread evaluator([&]() {
-    while (!stop.load()) {
+    evaluator_running.store(true);
+    do {
       const Decision decision = fixture.governor->evaluate(fixture.now + 1);
       HGM_CHECK(decision.assessment.coverage_ppm <= 1000000);
       HGM_CHECK(decision.explanation.size() <= 16384);
       evaluations.fetch_add(1);
-    }
+    } while (!stop.load());
   });
 
   std::vector<std::thread> publishers;
   for (std::size_t i = 0; i < 4; ++i) {
-    publishers.emplace_back([&fixture, i]() {
+    publishers.emplace_back([&fixture, &evaluator_running, i]() {
+      while (!evaluator_running.load()) {
+        std::this_thread::yield();
+      }
       for (std::size_t round = 0; round < 50; ++round) {
         Provenance provenance;
         provenance.publisher = fixture.publishers[i];

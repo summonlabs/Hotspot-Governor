@@ -152,7 +152,10 @@ target_compile_options(hotspot_governor PRIVATE ${HGM_WARNINGS})
 # the linker; on GCC/Clang the flags must also be passed at link time.
 if(HGM_ENABLE_ASAN)
   if(MSVC)
-    target_compile_options(hotspot_governor PUBLIC /fsanitize=address)
+    # Debug information is required: without it MSVC warns C5072, which /WX
+    # turns into an error, so the sanitized build did not compile.
+    target_compile_options(hotspot_governor PUBLIC /fsanitize=address /Zi)
+    target_link_options(hotspot_governor PUBLIC /INCREMENTAL:NO /DEBUG)
   else()
     target_compile_options(hotspot_governor PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(hotspot_governor PUBLIC -fsanitize=address,undefined)
