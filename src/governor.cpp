@@ -42,6 +42,15 @@ std::string bounded(std::string text, std::size_t limit) {
   return text;
 }
 
+JournalRecord epoch_record(CoordinatorEpoch epoch, BootId boot, Millis now) {
+  std::vector<std::byte> payload;
+  ByteWriter writer(payload);
+  writer.u64(epoch.value());
+  writer.u64(boot.value());
+  writer.i64(now);
+  return JournalRecord{JournalRecordType::EpochAdvance, 0, now, std::move(payload)};
+}
+
 }  // namespace
 
 Governor::Governor(GovernorConfig config) : config_(std::move(config)) {
@@ -69,51 +78,69 @@ BootId Governor::make_boot_id(Millis now) const {
 
 Status Governor::recover(Millis now) {
   std::lock_guard<std::mutex> lock(mutex_);
-  boot_ = make_boot_id(now);
-  epoch_ = config_.initial_epoch.valid() ? config_.initial_epoch : CoordinatorEpoch::from(1);
+  const BootId boot = make_boot_id(now);
+  CoordinatorEpoch epoch =
+      config_.initial_epoch.valid() ? config_.initial_epoch : CoordinatorEpoch::from(1);
 
   if (!config_.store.has_value()) {
     recovery_ = RecoveredState{};
     recovery_.notes.emplace_back("no durable store configured");
-    return Status::success();
-  }
-
-  store_ = std::make_unique<Store>(config_.store.value());
-  Status status = store_->open();
-  if (!status.ok()) {
-    store_.reset();
-    return status;
-  }
-
-  Result<RecoveredState> recovered = store_->recover();
-  if (!recovered.ok()) {
-    // A missing snapshot is a fresh boot, not a failure. Corruption is.
-    if (recovered.status().code() == ErrorCode::MissingEvidence) {
+  } else {
+    auto store = std::make_unique<Store>(config_.store.value());
+    Status status = store->open();
+    if (!status.ok()) return status;
+    Result<RecoveredState> recovered = store->recover();
+    if (recovered.ok()) {
+      recovery_ = std::move(recovered).value();
+      status = recovery_.outcome;
+    } else {
       recovery_ = RecoveredState{};
-      recovery_.notes.emplace_back("fresh boot: no durable state present");
-      return Status::success();
+      recovery_.outcome = recovered.status();
+      status = recovered.status();
     }
-    store_.reset();
-    return recovered.status();
+    // A missing snapshot is a fresh boot, not a failure. Everything else that
+    // could not be read is: the epoch it held must not be used again, and the
+    // next commit would replace it.
+    if (!status.ok() && status.code() != ErrorCode::MissingEvidence) return status;
+
+    store_ = std::move(store);
+    durable_ = recovery_.state;
+    recovered_evaluations_ = durable_.evaluations;
+    metrics_.count(metrics_.journal_replays, recovery_.applied_journal_records);
+    if (recovery_.recovered) metrics_.count(metrics_.recoveries);
+
+    // Restart always advances the epoch: an incarnation that died can never
+    // resume its authority. Committed history is restored; live authority is not.
+    if (recovery_.last_epoch.valid()) {
+      epoch = recovery_.last_epoch.next();
+      metrics_.count(metrics_.epoch_advances);
+    }
+    durable_.format_version = kDurableFormatVersion;
+    durable_.written_by_boot = boot;
+    durable_.epoch = epoch;
   }
 
-  recovery_ = std::move(recovered).value();
-  metrics_.count(metrics_.recoveries);
-
-  // Restart always advances the epoch: an incarnation that died can never
-  // resume its authority. Committed history is restored; live authority is not.
-  if (recovery_.last_epoch.valid()) {
-    epoch_ = recovery_.last_epoch.next();
-    metrics_.count(metrics_.epoch_advances);
-  }
-  durable_ = recovery_.state;
-  durable_.written_by_boot = boot_;
-  durable_.epoch = epoch_;
+  boot_ = boot;
+  epoch_ = epoch;
+  epoch_unsaved_ = store_ != nullptr;
 
   // Publisher authority, evidence and leases are explicitly not restored.
   publishers_.clear();
   snapshots_ = Snapshot{};
   engine_.reset();
+  return Status::success();
+}
+
+Status Governor::save_epoch_locked(Millis now) {
+  if (!epoch_unsaved_) return Status::success();
+  // As in install_epoch, the epoch becomes durable before anything counts under
+  // it. Otherwise a second restart would hand out the same epoch once more.
+  DurableState candidate = durable_snapshot_locked(now);
+  Status durable = store_->commit(candidate, {epoch_record(epoch_, boot_, now)});
+  if (!durable.ok()) return durable;
+  durable_ = std::move(candidate);
+  epoch_unsaved_ = false;
+  metrics_.count(metrics_.journal_appends);
   return Status::success();
 }
 
@@ -130,24 +157,14 @@ Status Governor::install_epoch(CoordinatorEpoch epoch, BootId coordinator_boot, 
   // crash between the two can only lose an unacknowledged change.
   const BootId next_boot = coordinator_boot.valid() ? coordinator_boot : boot_;
   if (store_ != nullptr) {
-    std::vector<std::byte> payload;
-    {
-      ByteWriter writer(payload);
-      writer.u64(epoch.value());
-      writer.u64(next_boot.value());
-      writer.i64(now);
-    }
-    DurableState candidate = durable_;
-    candidate.format_version = kDurableFormatVersion;
+    DurableState candidate = durable_snapshot_locked(now);
     candidate.written_by_boot = next_boot;
     candidate.epoch = epoch;
-    candidate.evaluations = engine_.evaluations();
-    candidate.written_at = now;
-    candidate.journal_sequence = store_->journal_sequence();
-    Status durable = store_->commit(
-        candidate, {JournalRecord{JournalRecordType::EpochAdvance, 0, now, std::move(payload)}});
+    Status durable = store_->commit(candidate, {epoch_record(epoch, next_boot, now)});
     if (!durable.ok()) return durable;
     durable_ = std::move(candidate);
+    epoch_unsaved_ = false;
+    metrics_.count(metrics_.journal_appends);
   }
 
   const bool advanced = epoch_ != epoch;
@@ -162,6 +179,7 @@ Status Governor::install_epoch(CoordinatorEpoch epoch, BootId coordinator_boot, 
       publisher.died_at = now;
       publisher.generation = StreamGeneration{};
       publisher.stream_generations.fill(0);
+      publisher.payload_generations.fill(0);
       publisher.last_sequence = 0;
     }
   }
@@ -179,9 +197,16 @@ Status Governor::register_publisher(const HelloPayload& hello, Millis now, Welco
   if (!hello.boot.valid()) {
     return Status::failure(ErrorCode::InvalidArgument, "publisher boot id 0 is reserved");
   }
+  if (hello.protocol_version != kFrameProtocolVersion) {
+    return Status::failure(ErrorCode::UnsupportedVersion,
+                           "publisher protocol version is not supported");
+  }
   if (!epoch_.valid()) {
     return Status::failure(ErrorCode::NotStarted, "no coordinator epoch is installed");
   }
+  // Every admission needs a registration, so no frame can count before this.
+  Status saved = save_epoch_locked(now);
+  if (!saved.ok()) return saved;
 
   PublisherState* existing = find_publisher(hello.publisher);
   if (existing != nullptr) {
@@ -208,6 +233,7 @@ Status Governor::register_publisher(const HelloPayload& hello, Millis now, Welco
       existing->last_sequence = 0;
       existing->generation = StreamGeneration{};
       existing->stream_generations.fill(0);
+      existing->payload_generations.fill(0);
       existing->alive = true;
       existing->first_seen = now;
       existing->last_seen = now;
@@ -245,80 +271,120 @@ Status Governor::note_publisher_death(PublisherId publisher, Millis now) {
   if (state == nullptr) {
     return Status::failure(ErrorCode::UnknownPublisher, "publisher is not registered");
   }
-  if (store_ != nullptr) {
-    std::vector<std::byte> payload;
-    {
-      ByteWriter writer(payload);
-      writer.u64(publisher.value());
-      writer.i64(now);
-    }
-    DurableState candidate = durable_;
-    candidate.format_version = kDurableFormatVersion;
-    candidate.written_by_boot = boot_;
-    candidate.epoch = epoch_;
-    candidate.evaluations = engine_.evaluations();
-    candidate.written_at = now;
-    candidate.journal_sequence = store_->journal_sequence();
-    Status durable = store_->commit(
-        candidate, {JournalRecord{JournalRecordType::PublisherDeath, 0, now, std::move(payload)}});
-    if (!durable.ok()) return durable;
-    durable_ = std::move(candidate);
+  return lose_publisher_locked(*state, now);
+}
+
+Status Governor::note_publisher_death(PublisherId publisher, Incarnation incarnation, BootId boot,
+                                      Millis now) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  PublisherState* state = find_publisher(publisher);
+  if (state == nullptr) {
+    return Status::failure(ErrorCode::UnknownPublisher, "publisher is not registered");
   }
+  if (state->incarnation != incarnation || state->boot != boot) return Status::success();
+  return lose_publisher_locked(*state, now);
+}
 
-  if (!state->alive) return Status::success();
-  state->alive = false;
-  state->died_at = now;
-  metrics_.count(metrics_.publisher_deaths);
-
-  if (config_.drop_evidence_on_publisher_death) {
-    // Drop only the snapshots this publisher owned; other publishers' evidence
-    // is untouched.
-    if (snapshots_.topology.has_value() &&
-        snapshots_.topology->provenance().publisher == publisher) {
-      snapshots_.topology.reset();
-    }
-    if (snapshots_.capacity.has_value() &&
-        snapshots_.capacity->provenance().publisher == publisher) {
-      snapshots_.capacity.reset();
-    }
-    if (snapshots_.signals.has_value() &&
-        snapshots_.signals->provenance().publisher == publisher) {
-      snapshots_.signals.reset();
-    }
-    if (snapshots_.paths.has_value() && snapshots_.paths->provenance().publisher == publisher) {
-      snapshots_.paths.reset();
-    }
-    if (snapshots_.traffic.has_value() && snapshots_.traffic->provenance().publisher == publisher) {
-      snapshots_.traffic.reset();
-    }
-    if (snapshots_.policy.has_value() && snapshots_.policy->provenance().publisher == publisher) {
-      snapshots_.policy.reset();
+Status Governor::lose_publisher_locked(PublisherState& state, Millis now) {
+  // The authority goes first: a store that cannot be written must not keep a
+  // dead incarnation alive.
+  if (state.alive) {
+    state.alive = false;
+    state.died_at = now;
+    metrics_.count(metrics_.publisher_deaths);
+    if (config_.drop_evidence_on_publisher_death) {
+      // Drop only the snapshots this publisher owned; other publishers' evidence
+      // is untouched.
+      if (snapshots_.topology.has_value() &&
+          snapshots_.topology->provenance().publisher == state.id) {
+        snapshots_.topology.reset();
+      }
+      if (snapshots_.capacity.has_value() &&
+          snapshots_.capacity->provenance().publisher == state.id) {
+        snapshots_.capacity.reset();
+      }
+      if (snapshots_.signals.has_value() &&
+          snapshots_.signals->provenance().publisher == state.id) {
+        snapshots_.signals.reset();
+      }
+      if (snapshots_.paths.has_value() && snapshots_.paths->provenance().publisher == state.id) {
+        snapshots_.paths.reset();
+      }
+      if (snapshots_.traffic.has_value() && snapshots_.traffic->provenance().publisher == state.id) {
+        snapshots_.traffic.reset();
+      }
+      if (snapshots_.policy.has_value() && snapshots_.policy->provenance().publisher == state.id) {
+        snapshots_.policy.reset();
+      }
     }
   }
 
+  if (store_ == nullptr) return Status::success();
+  std::vector<std::byte> payload;
+  {
+    ByteWriter writer(payload);
+    writer.u64(state.id.value());
+    writer.i64(now);
+  }
+  DurableState candidate = durable_snapshot_locked(now);
+  Status durable = store_->commit(
+      candidate, {JournalRecord{JournalRecordType::PublisherDeath, 0, now, std::move(payload)}});
+  if (!durable.ok()) return durable;
+  durable_ = std::move(candidate);
+  metrics_.count(metrics_.journal_appends);
   return Status::success();
 }
 
-Status Governor::verify_references_locked() const {
-  if (!snapshots_.topology.has_value()) {
-    // Without a topology there is nothing to verify against; detection will
-    // refuse the evidence for the same reason.
-    return Status::success();
-  }
+void Governor::verify_installed_locked() {
+  verified_topology_ = TopologyId{};
+  verified_capacity_ = CapacityId{};
+  verified_signals_ = EvidenceId{};
+  verified_paths_ = PathSetId{};
+  if (!snapshots_.topology.has_value()) return;
   const TopologySnapshot& topology = snapshots_.topology.value();
-  if (snapshots_.capacity.has_value() && !references_resolve(topology, snapshots_.capacity.value())) {
-    return Status::failure(ErrorCode::UnknownResource,
-                           "capacity names a resource the topology does not define");
+  verified_topology_ = topology.id();
+  if (snapshots_.capacity.has_value() && references_resolve(topology, snapshots_.capacity.value())) {
+    verified_capacity_ = snapshots_.capacity->id();
   }
-  if (snapshots_.signals.has_value() && !references_resolve(topology, snapshots_.signals.value())) {
-    return Status::failure(ErrorCode::UnknownResource,
-                           "signals name a resource the topology does not define");
+  if (snapshots_.signals.has_value() && references_resolve(topology, snapshots_.signals.value())) {
+    verified_signals_ = snapshots_.signals->id();
   }
-  if (snapshots_.paths.has_value() && !references_resolve(topology, snapshots_.paths.value())) {
-    return Status::failure(ErrorCode::UnknownResource,
-                           "a path traverses a resource the topology does not define");
+  if (snapshots_.paths.has_value() && references_resolve(topology, snapshots_.paths.value())) {
+    verified_paths_ = snapshots_.paths->id();
   }
-  return Status::success();
+}
+
+AuthorityGrant Governor::publisher_authority_locked() const {
+  AuthorityGrant finding;
+  finding.domain = AuthorityDomain::PublisherIncarnation;
+  finding.granted = true;
+  std::vector<PublisherId> named;
+  const auto consider = [this, &finding, &named](const auto& snapshot) {
+    if (!snapshot.has_value()) return;
+    const Provenance& source = snapshot->provenance();
+    const PublisherState* state = find_publisher(source.publisher);
+    if (state == nullptr || !state->alive || state->incarnation != source.incarnation ||
+        state->boot != source.boot || state->epoch != source.epoch) {
+      finding.granted = false;
+    }
+    if (std::find(named.begin(), named.end(), source.publisher) != named.end()) return;
+    named.push_back(source.publisher);
+    if (!finding.binding.empty()) finding.binding.push_back(' ');
+    finding.binding.append("publisher=" + source.publisher.hex() + " inc=" + source.incarnation.hex());
+  };
+  consider(snapshots_.topology);
+  consider(snapshots_.capacity);
+  consider(snapshots_.signals);
+  consider(snapshots_.paths);
+  consider(snapshots_.traffic);
+  consider(snapshots_.policy);
+  if (named.empty()) {
+    finding.granted = false;
+    finding.reason = "no evidence installed";
+  } else {
+    finding.reason = finding.granted ? "publishers alive" : "a publisher of this evidence is gone";
+  }
+  return finding;
 }
 
 PublisherState* Governor::find_publisher(PublisherId id) {
@@ -361,11 +427,39 @@ Status Governor::admit_locked(const Frame& frame, Millis now, AdmissionReport& r
     metrics_.count(metrics_.frames_rejected);
     return status;
   }
+  if (frame.header.version != kFrameProtocolVersion) {
+    metrics_.count(metrics_.frames_malformed);
+    metrics_.count(metrics_.frames_rejected);
+    return Status::failure(ErrorCode::UnsupportedVersion, "frame protocol version is not supported");
+  }
+
+  const auto check_epoch = [this, &frame, &report]() -> Status {
+    if (!epoch_.valid()) {
+      metrics_.count(metrics_.frames_rejected);
+      return Status::failure(ErrorCode::NotStarted, "no coordinator epoch is installed");
+    }
+    if (frame.header.epoch < epoch_) {
+      metrics_.count(metrics_.rejected_stale_epoch);
+      metrics_.count(metrics_.frames_stale);
+      metrics_.count(metrics_.frames_rejected);
+      report.stale = true;
+      return Status::failure(ErrorCode::StaleEpoch, "frame epoch " + frame.header.epoch.hex() +
+                                                        " is older than " + epoch_.hex());
+    }
+    if (frame.header.epoch > epoch_) {
+      metrics_.count(metrics_.frames_rejected);
+      return Status::failure(ErrorCode::UnknownEpoch,
+                             "frame epoch " + frame.header.epoch.hex() + " is not installed");
+    }
+    return Status::success();
+  };
 
   // A heartbeat carries no stream payload; it only refreshes liveness, and it
   // does so under exactly the same epoch, incarnation and sequence fencing as
   // any other frame.
   if (frame.header.type == MessageType::Heartbeat) {
+    status = check_epoch();
+    if (!status.ok()) return status;
     PublisherState* heartbeat_publisher = find_publisher(frame.header.publisher);
     if (heartbeat_publisher == nullptr) {
       metrics_.count(metrics_.frames_rejected);
@@ -405,23 +499,8 @@ Status Governor::admit_locked(const Frame& frame, Millis now, AdmissionReport& r
     return Status::failure(ErrorCode::MalformedFrame, "message type does not carry a stream");
   }
 
-  if (!epoch_.valid()) {
-    metrics_.count(metrics_.frames_rejected);
-    return Status::failure(ErrorCode::NotStarted, "no coordinator epoch is installed");
-  }
-  if (frame.header.epoch < epoch_) {
-    metrics_.count(metrics_.rejected_stale_epoch);
-    metrics_.count(metrics_.frames_stale);
-    metrics_.count(metrics_.frames_rejected);
-    report.stale = true;
-    return Status::failure(ErrorCode::StaleEpoch,
-                           "frame epoch " + frame.header.epoch.hex() + " is older than " + epoch_.hex());
-  }
-  if (frame.header.epoch > epoch_) {
-    metrics_.count(metrics_.frames_rejected);
-    return Status::failure(ErrorCode::UnknownEpoch,
-                           "frame epoch " + frame.header.epoch.hex() + " is not installed");
-  }
+  status = check_epoch();
+  if (!status.ok()) return status;
 
   PublisherState* publisher = find_publisher(frame.header.publisher);
   if (publisher == nullptr) {
@@ -445,6 +524,7 @@ Status Governor::admit_locked(const Frame& frame, Millis now, AdmissionReport& r
     publisher->last_sequence = 0;
     publisher->generation = StreamGeneration{};
     publisher->stream_generations.fill(0);
+    publisher->payload_generations.fill(0);
   }
   if (frame.header.sequence == publisher->last_sequence) {
     metrics_.count(metrics_.frames_duplicate);
@@ -490,13 +570,40 @@ Status Governor::admit_locked(const Frame& frame, Millis now, AdmissionReport& r
   provenance.generation = StreamGeneration{stream, frame.header.generation};
   provenance.emitted_at = frame.header.emitted_at;
 
-  // Decode into a local; nothing is installed until the decode fully succeeds.
+  // The generation inside the payload is the one that later evidence binds. Like
+  // the generation of the frame it never goes back within one incarnation.
+  std::uint64_t payload_generation = 0;
+  const auto check_generation = [publisher, slot, &payload_generation](std::uint64_t value) -> Status {
+    if (value == 0) {
+      return Status::failure(ErrorCode::InvalidArgument, "payload generation 0 is reserved");
+    }
+    if (value < publisher->payload_generations[slot]) {
+      return Status::failure(ErrorCode::StaleGeneration, "payload generation went backwards");
+    }
+    payload_generation = value;
+    return Status::success();
+  };
+  // Structural cross-check against the live topology generation, performed once
+  // per admitted frame instead of once per evaluation. A snapshot that names a
+  // resource the topology does not define is refused before it is installed, so
+  // the previous snapshot stays. Without a topology there is nothing to check
+  // against; the check then happens when the topology arrives.
+  const auto check_references = [this](const auto& snapshot, const char* refusal) -> Status {
+    if (snapshots_.topology.has_value() &&
+        !references_resolve(snapshots_.topology.value(), snapshot)) {
+      return Status::failure(ErrorCode::UnknownResource, refusal);
+    }
+    return Status::success();
+  };
+
+  // Decode into a local; nothing is installed until every check has passed.
   std::size_t records = 0;
   switch (frame.header.type) {
     case MessageType::Topology: {
       TopologySnapshot snapshot;
       status = decode_topology_payload(std::span<const std::byte>(frame.payload.data(), frame.payload.size()),
                                        snapshot);
+      if (status.ok()) status = check_generation(snapshot.generation().value());
       if (!status.ok()) break;
       if (snapshots_.topology.has_value() &&
           snapshot.generation() <= snapshots_.topology->generation()) {
@@ -507,42 +614,61 @@ Status Governor::admit_locked(const Frame& frame, Millis now, AdmissionReport& r
       records = snapshot.resource_count();
       snapshot.set_provenance(provenance);
       snapshots_.topology = std::move(snapshot);
+      // Evidence bound to the previous generation stays installed; detection refuses
+      // it through its binding until it is published again.
+      verify_installed_locked();
       break;
     }
     case MessageType::Capacity: {
       CapacitySnapshot snapshot;
       status = decode_capacity_payload(std::span<const std::byte>(frame.payload.data(), frame.payload.size()),
                                        snapshot);
+      if (status.ok()) status = check_generation(snapshot.generation().value());
+      if (status.ok()) {
+        status = check_references(snapshot, "capacity names a resource the topology does not define");
+      }
       if (!status.ok()) break;
       records = snapshot.size();
       snapshot.set_provenance(provenance);
       snapshots_.capacity = std::move(snapshot);
+      verified_capacity_ = snapshots_.capacity->id();
       break;
     }
     case MessageType::Signals: {
       SignalSnapshot snapshot;
       status = decode_signals_payload(std::span<const std::byte>(frame.payload.data(), frame.payload.size()),
                                       snapshot);
+      if (status.ok()) status = check_generation(snapshot.generation().value());
+      if (status.ok()) {
+        status = check_references(snapshot, "signals name a resource the topology does not define");
+      }
       if (!status.ok()) break;
       records = snapshot.size();
       snapshot.set_provenance(provenance);
       snapshots_.signals = std::move(snapshot);
+      verified_signals_ = snapshots_.signals->id();
       break;
     }
     case MessageType::Paths: {
       PathSnapshot snapshot;
       status = decode_paths_payload(std::span<const std::byte>(frame.payload.data(), frame.payload.size()),
                                     snapshot);
+      if (status.ok()) status = check_generation(snapshot.generation().value());
+      if (status.ok()) {
+        status = check_references(snapshot, "a path traverses a resource the topology does not define");
+      }
       if (!status.ok()) break;
       records = snapshot.size();
       snapshot.set_provenance(provenance);
       snapshots_.paths = std::move(snapshot);
+      verified_paths_ = snapshots_.paths->id();
       break;
     }
     case MessageType::Traffic: {
       TrafficSnapshot snapshot;
       status = decode_traffic_payload(std::span<const std::byte>(frame.payload.data(), frame.payload.size()),
                                       snapshot);
+      if (status.ok()) status = check_generation(snapshot.generation().value());
       if (!status.ok()) break;
       records = snapshot.size();
       snapshot.set_provenance(provenance);
@@ -553,6 +679,7 @@ Status Governor::admit_locked(const Frame& frame, Millis now, AdmissionReport& r
       PolicySnapshot snapshot;
       status = decode_policy_payload(std::span<const std::byte>(frame.payload.data(), frame.payload.size()),
                                      snapshot);
+      if (status.ok()) status = check_generation(snapshot.generation().value());
       if (!status.ok()) break;
       snapshot.set_provenance(provenance);
       snapshots_.policy = std::move(snapshot);
@@ -567,28 +694,16 @@ Status Governor::admit_locked(const Frame& frame, Millis now, AdmissionReport& r
     metrics_.count(metrics_.frames_rejected);
     if (is_integrity(status.code())) metrics_.count(metrics_.frames_malformed);
     if (is_stale(status.code())) metrics_.count(metrics_.frames_stale);
+    if (status.code() == ErrorCode::StaleGeneration) {
+      metrics_.count(metrics_.rejected_stale_generation);
+    }
     return status;
   }
-
-  // Structural cross-check against the live topology generation, performed once
-  // per admitted frame instead of once per evaluation. A snapshot that names a
-  // resource the topology does not define is refused outright and the previous
-  // snapshot stays installed.
-  {
-    const Status verified = verify_references_locked();
-    if (!verified.ok()) {
-      metrics_.count(metrics_.frames_rejected);
-      return verified;
-    }
-  }
-  verified_topology_ = snapshots_.topology.has_value() ? snapshots_.topology->id() : TopologyId{};
-  verified_capacity_ = snapshots_.capacity.has_value() ? snapshots_.capacity->id() : CapacityId{};
-  verified_signals_ = snapshots_.signals.has_value() ? snapshots_.signals->id() : EvidenceId{};
-  verified_paths_ = snapshots_.paths.has_value() ? snapshots_.paths->id() : PathSetId{};
 
   publisher->last_sequence = frame.header.sequence;
   publisher->generation = incoming;
   publisher->stream_generations[slot] = frame.header.generation;
+  publisher->payload_generations[slot] = payload_generation;
   publisher->last_seen = now;
   publisher->alive = true;
   publisher->accepted = sat_add<std::uint64_t>(publisher->accepted, 1ull);
@@ -612,7 +727,9 @@ Decision Governor::evaluate(Millis now) {
   if (snapshots_.traffic.has_value()) input.traffic = &snapshots_.traffic.value();
   if (snapshots_.policy.has_value()) input.policy = &snapshots_.policy.value();
   input.now = now;
-  input.epoch = epoch_;
+  // An epoch that cannot be saved authorises nothing: the decision then states
+  // that no coordinator epoch is installed.
+  if (save_epoch_locked(now).ok()) input.epoch = epoch_;
   input.boot = boot_;
   input.tracker = &engine_.tracker();
   input.references_preverified =
@@ -624,12 +741,13 @@ Decision Governor::evaluate(Millis now) {
       verified_paths_ ==
           (snapshots_.paths.has_value() ? snapshots_.paths->id() : PathSetId{});
 
-  Decision decision = engine_.decide(input);
+  Decision decision = engine_.decide(input, publisher_authority_locked());
   record_decision_locked(decision, now);
   return decision;
 }
 
 void Governor::record_decision_locked(const Decision& decision, Millis now) {
+  const std::size_t history_bound = std::min(config_.max_history, Limits::kMaxHotspots);
   for (const Hotspot& hotspot : decision.assessment.hotspots) {
     DurableHotspot entry;
     entry.id = hotspot.id;
@@ -644,8 +762,9 @@ void Governor::record_decision_locked(const Decision& decision, Millis now) {
                                  [&entry](const DurableHotspot& existing) { return existing.id == entry.id; });
     if (it != durable_.hotspots.end()) {
       *it = std::move(entry);
-    } else {
-      if (durable_.hotspots.size() >= std::min(config_.max_history, Limits::kMaxHotspots)) {
+    } else if (history_bound > 0) {
+      // A recovered history may be longer than the bound of this configuration.
+      while (durable_.hotspots.size() >= history_bound) {
         durable_.hotspots.erase(durable_.hotspots.begin());
       }
       durable_.hotspots.push_back(std::move(entry));
@@ -675,7 +794,7 @@ DurableState Governor::durable_snapshot_locked(Millis now) const {
   state.format_version = kDurableFormatVersion;
   state.written_by_boot = boot_;
   state.epoch = epoch_;
-  state.evaluations = engine_.evaluations();
+  state.evaluations = sat_add(recovered_evaluations_, engine_.evaluations());
   state.written_at = now;
   state.journal_sequence = store_ != nullptr ? store_->journal_sequence() : 0;
   return state;
@@ -692,8 +811,8 @@ Status Governor::commit_durable(Millis now) {
   Status status = store_->commit(state, records);
   if (!status.ok()) return status;
   durable_ = state;
-  metrics_.count(metrics_.journal_appends,
-                 sat_add<std::uint64_t>(1ull, static_cast<std::uint64_t>(records.size())));
+  epoch_unsaved_ = false;
+  metrics_.count(metrics_.journal_appends, static_cast<std::uint64_t>(records.size()));
   return Status::success();
 }
 

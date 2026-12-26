@@ -71,8 +71,9 @@ void check_not_equal(const A& actual, const B& unexpected, const char* text, con
   }
 }
 
-// Runs every registered test, or only those in the named suite.
-int run_all(const std::string& suite_filter);
+// Runs every registered test, only those in the named suite, or the one case with the full name
+// "suite.name". A selection that matches nothing is a failure.
+int run_all(const std::string& suite_filter, const std::string& case_filter = {});
 
 }  // namespace hgmtest
 

@@ -85,10 +85,10 @@ std::string_view to_string(RemediationState state) noexcept {
 // --- SaturationTracker ------------------------------------------------------
 
 SaturationTracker::Entry SaturationTracker::carry(ResourceId id, Millis now) const {
-  static_cast<void>(now);
   const Entry* entry = find(id);
   if (entry == nullptr) return Entry{};
   if (entry->last_saturated == kNoTime) return Entry{};
+  if (now < entry->first_saturated) return Entry{};
   return *entry;
 }
 
@@ -253,6 +253,8 @@ FabricAssessment detect(const DecisionInput& input) {
     }
   }
 
+  result.thresholds = thresholds;
+
   // --- topology -------------------------------------------------------------
   if (input.topology == nullptr || !input.topology->built()) {
     auth.deny(AuthorityDomain::Topology, "topology evidence missing");
@@ -263,6 +265,13 @@ FabricAssessment detect(const DecisionInput& input) {
   if (!topology.fresh_at(now)) {
     auth.deny(AuthorityDomain::Topology, "topology validity window elapsed");
     diagnose(ErrorCode::StaleTopology, "topology snapshot is past its validity window");
+    return reject(CongestionScope::Unknown, "stale topology invalidates localization");
+  }
+  // valid_from is the observation time of the topology stream. A topology of the future is not
+  // evidence yet; age_ms treats it like a missing observation.
+  if (age_ms(topology.valid_from(), now) > static_cast<Millis>(thresholds.max_topology_age_ms)) {
+    auth.deny(AuthorityDomain::Topology, "topology is older than the policy permits or not valid yet");
+    diagnose(ErrorCode::StaleTopology, "topology snapshot is older than the policy permits or not valid yet");
     return reject(CongestionScope::Unknown, "stale topology invalidates localization");
   }
   auth.grant(AuthorityDomain::Topology, "topology fresh",
@@ -347,7 +356,7 @@ FabricAssessment detect(const DecisionInput& input) {
   result.resource_count = n;
 
   if (n == 0) {
-    return reject(CongestionScope::None, "topology declares no resources");
+    return reject(CongestionScope::Unknown, "topology declares no resources: nothing was observed");
   }
 
   // Every piece of evidence declares the exact topology generation it was
@@ -387,6 +396,8 @@ FabricAssessment detect(const DecisionInput& input) {
   std::size_t contradictory_count = 0;
   std::size_t stale_count = 0;
   std::size_t unusable_count = 0;
+  std::size_t omitted_pressures = 0;
+  bool capacity_overflow = false;
 
   for (std::size_t i = 0; i < n; ++i) {
     const Resource& resource = resources[i];
@@ -395,7 +406,7 @@ FabricAssessment detect(const DecisionInput& input) {
       ++unusable_count;
       continue;
     }
-    fabric_capacity = sat_add(fabric_capacity, entry->capacity_units);
+    if (!add_ok(fabric_capacity, entry->capacity_units, fabric_capacity)) capacity_overflow = true;
 
     const ResourceSignals* sample = signals.find(resource.id);
     if (sample == nullptr) continue;
@@ -442,7 +453,7 @@ FabricAssessment detect(const DecisionInput& input) {
         (cell.utilization_ppm < thresholds.contradiction_utilization_ppm &&
          (queue_pressured || buffer_pressured)) ||
         (sample->offered_bps > 0 && sample->utilized_units == 0 &&
-         sample->queue_depth_units == 0 && sample->drop_units == 0);
+         sample->queue_depth_units == 0 && sample->buffer_used_bytes == 0 && sample->drop_units == 0);
 
     const bool quality_ok = sample->quality == TelemetryQuality::Healthy ||
                             sample->quality == TelemetryQuality::Degraded;
@@ -490,6 +501,8 @@ FabricAssessment detect(const DecisionInput& input) {
         pressure.contradictory = contradiction;
         pressure.stale = false;
         result.pressures.push_back(std::move(pressure));
+      } else {
+        ++omitted_pressures;
       }
     }
   }
@@ -511,6 +524,17 @@ FabricAssessment detect(const DecisionInput& input) {
           .value_or(0u);
   result.global_share_ppm = ratio_ppm(saturated_capacity, fabric_capacity).value_or(0u);
 
+  if (omitted_pressures > 0) {
+    diagnose(ErrorCode::BoundExceeded, "pressure entries exceeded the reporting bound; " +
+                                           std::to_string(omitted_pressures) + " entries not reported");
+  }
+
+  if (capacity_overflow) {
+    // Every share and every coverage figure is measured against this sum.
+    auth.deny(AuthorityDomain::Capacity, "total capacity exceeds the representable range");
+    diagnose(ErrorCode::OutOfRange, "the sum of all capacities does not fit into 64 bits");
+    return reject(CongestionScope::Unknown, "total capacity is out of range: no share can be established");
+  }
   if (fabric_capacity == 0) {
     auth.deny(AuthorityDomain::Signals, "no usable capacity evidence");
     diagnose(ErrorCode::InsufficientCoverage, "no resource carries usable capacity evidence");
@@ -526,7 +550,8 @@ FabricAssessment detect(const DecisionInput& input) {
   }
   // Coverage is measured on *believable* evidence: a fabric full of suspect or
   // stale samples is UNKNOWN, never "no congestion".
-  if (result.admissible_coverage_ppm < thresholds.min_coverage_ppm) {
+  // Not even a floor of zero turns the absence of evidence into an answer.
+  if (admissible_count == 0 || result.admissible_coverage_ppm < thresholds.min_coverage_ppm) {
     auth.deny(AuthorityDomain::Signals, "admissible telemetry coverage below the policy floor");
     diagnose(ErrorCode::InsufficientCoverage,
              "admissible capacity " + std::to_string(result.admissible_coverage_ppm) +
@@ -553,6 +578,43 @@ FabricAssessment detect(const DecisionInput& input) {
   std::vector<std::size_t> component;
   std::size_t truncated_hotspots = 0;
 
+  // The verdict is taken from every component, also from those that no longer fit into the lists.
+  std::size_t confirmed_count = 0;
+  std::size_t localized_count = 0;
+  std::size_t regional_count = 0;
+  std::size_t global_count = 0;
+  std::size_t unlocalized_count = 0;
+  std::uint64_t confirmed_share = 0;
+  bool oversized_region = false;
+
+  // Attribution and persistence are findings about one hotspot. Each hotspot states its own; the
+  // fabric states a refusal if there is one, whatever the order of the resources.
+  struct Finding {
+    bool stated = false;
+    bool granted = false;
+    std::string reason;
+    std::string binding;
+  };
+  Finding fabric_attribution;
+  Finding fabric_persistence;
+  const auto state = [](Hotspot& hotspot, Finding& fabric, AuthorityDomain domain, bool granted,
+                        std::string reason, std::string binding) {
+    if (!fabric.stated || (fabric.granted && !granted)) {
+      fabric = Finding{true, granted, reason, binding};
+    }
+    if (granted) {
+      hotspot.authority.grant(domain, std::move(reason), std::move(binding));
+    } else {
+      hotspot.authority.deny(domain, std::move(reason), std::move(binding));
+    }
+  };
+
+  // Component that last visited a path: a path through several saturated resources carries its
+  // demand once.
+  std::vector<std::uint32_t> path_visited;
+  if (paths_ok && traffic_ok) path_visited.assign(input.paths->paths().size(), 0u);
+  std::uint32_t component_number = 0;
+
   for (std::size_t seed = 0; seed < n; ++seed) {
     if ((cells[seed].flags & kSaturated) == 0 || visited[seed] != 0) continue;
 
@@ -574,6 +636,7 @@ FabricAssessment detect(const DecisionInput& input) {
       }
     }
     std::sort(component.begin(), component.end());
+    ++component_number;
 
     Hotspot hotspot;
     hotspot.saturated_count = component.size();
@@ -588,6 +651,7 @@ FabricAssessment detect(const DecisionInput& input) {
 
     std::uint64_t component_capacity = 0;
     Millis latest_first = kNoTime;
+    Millis earliest_last = kNoTime;
     std::uint32_t min_samples = 0;
     bool have_history = false;
 
@@ -604,14 +668,23 @@ FabricAssessment detect(const DecisionInput& input) {
       SaturationTracker::Entry entry_state;
       if (persistence_tracked) {
         const SaturationTracker::Entry previous = input.tracker->carry(resources[index].id, now);
+        const ResourceSignals* sample = signals.find(resources[index].id);
+        const Millis observed = sample != nullptr ? sample->observed_at : kNoTime;
         if (previous.samples == 0) {
           entry_state.first_saturated = now;
+          entry_state.last_saturated = now;
           entry_state.samples = 1;
+          entry_state.last_sample = observed;
         } else {
-          entry_state.first_saturated = previous.first_saturated;
-          entry_state.samples = previous.samples == UINT32_MAX ? UINT32_MAX : previous.samples + 1;
+          // Evaluating the same sample again proves nothing new: only a newer sample extends the
+          // series, in count and in time.
+          entry_state = previous;
+          if (observed > previous.last_sample) {
+            entry_state.last_saturated = now;
+            entry_state.samples = previous.samples == UINT32_MAX ? UINT32_MAX : previous.samples + 1;
+            entry_state.last_sample = observed;
+          }
         }
-        entry_state.last_saturated = now;
       } else {
         entry_state.first_saturated = now;
         entry_state.last_saturated = now;
@@ -621,17 +694,19 @@ FabricAssessment detect(const DecisionInput& input) {
 
       if (!have_history) {
         latest_first = entry_state.first_saturated;
+        earliest_last = entry_state.last_saturated;
         min_samples = entry_state.samples;
         have_history = true;
       } else {
         if (entry_state.first_saturated > latest_first) latest_first = entry_state.first_saturated;
+        if (entry_state.last_saturated < earliest_last) earliest_last = entry_state.last_saturated;
         if (entry_state.samples < min_samples) min_samples = entry_state.samples;
       }
     }
 
     hotspot.saturated_capacity_units = component_capacity;
     hotspot.share_ppm = ratio_ppm(component_capacity, fabric_capacity).value_or(0u);
-    hotspot.persistence_ms = elapsed_ms(latest_first, now);
+    hotspot.persistence_ms = elapsed_ms(latest_first, earliest_last);
     hotspot.sample_count = min_samples;
     hotspot.first_observed = latest_first;
     hotspot.last_observed = now;
@@ -659,11 +734,13 @@ FabricAssessment detect(const DecisionInput& input) {
     const bool comparison_available = hotspot.healthy_neighbor_count > 0;
 
     // --- regions -------------------------------------------------------------
+    // The topology bounds the number of distinct regions; every member counts, since the scope
+    // depends on it.
     std::vector<RegionId> regions;
-    regions.reserve(std::min(component.size(), Limits::kMaxRegions));
     for (const std::size_t index : component) {
-      if (regions.size() >= Limits::kMaxRegions) break;
-      regions.push_back(resources[index].region);
+      if (regions.empty() || regions.back() != resources[index].region) {
+        regions.push_back(resources[index].region);
+      }
     }
     std::sort(regions.begin(), regions.end());
     regions.erase(std::unique(regions.begin(), regions.end()), regions.end());
@@ -677,10 +754,11 @@ FabricAssessment detect(const DecisionInput& input) {
       hotspot.scope = CongestionScope::Global;
     } else if (all_admissible_saturated) {
       hotspot.scope = CongestionScope::Global;
-    } else if (hotspot.regions.size() > thresholds.max_local_regions) {
-      hotspot.scope = CongestionScope::Regional;
     } else if (!comparison_available) {
       hotspot.scope = CongestionScope::Unknown;
+    } else if (hotspot.regions.size() > thresholds.max_local_regions ||
+               hotspot.share_ppm > thresholds.max_local_share_ppm) {
+      hotspot.scope = CongestionScope::Regional;
     } else {
       hotspot.scope = CongestionScope::Localized;
     }
@@ -703,9 +781,17 @@ FabricAssessment detect(const DecisionInput& input) {
     std::vector<Accumulator> accumulators;
     std::unordered_map<std::uint64_t, std::size_t> accumulator_index;
     std::uint64_t fresh_demand = 0;
+    std::uint64_t anonymous_demand = 0;  // fresh, but not attributed to any listed flow
     std::uint64_t stale_demand = 0;
     std::uint32_t distinct_fresh_paths = 0;
     bool attribution_incomplete = false;
+    bool demand_overflow = false;
+    const auto accumulate = [&demand_overflow](std::uint64_t& total, std::uint64_t value) {
+      if (!add_ok(total, value, total)) {
+        total = UINT64_MAX;
+        demand_overflow = true;
+      }
+    };
 
     if (paths_ok && traffic_ok) {
       const PathSnapshot& paths = *input.paths;
@@ -715,6 +801,9 @@ FabricAssessment detect(const DecisionInput& input) {
 
       for (const std::size_t index : component) {
         for (const std::uint32_t path_index : paths.paths_through(resources[index].id)) {
+          if (path_visited[path_index] == component_number) continue;
+          path_visited[path_index] = component_number;
+          bool fresh_path = false;
           const PathRecord& path = path_records[path_index];
           const auto begin = std::lower_bound(
               traffic_records.begin(), traffic_records.end(), path.id,
@@ -725,11 +814,18 @@ FabricAssessment detect(const DecisionInput& input) {
                                    static_cast<Millis>(thresholds.max_traffic_age_ms) &&
                                (record.quality == TelemetryQuality::Healthy ||
                                 record.quality == TelemetryQuality::Degraded);
+            if (fresh) fresh_path = true;
+            if (!record.flow.valid()) {
+              // Flow 0 is "no flow stated". Such demand has no contributor to name.
+              accumulate(fresh ? anonymous_demand : stale_demand, record.demand_bps);
+              continue;
+            }
             std::size_t slot = 0;
             const auto found = accumulator_index.find(record.flow.value());
             if (found == accumulator_index.end()) {
               if (accumulators.size() >= Limits::kMaxContributorAccumulators) {
                 attribution_incomplete = true;
+                accumulate(fresh ? anonymous_demand : stale_demand, record.demand_bps);
                 continue;
               }
               Accumulator created;
@@ -749,23 +845,27 @@ FabricAssessment detect(const DecisionInput& input) {
                 accumulator.best_path_bps = record.demand_bps;
                 accumulator.path = path.id;
               }
-              fresh_demand = sat_add(fresh_demand, record.demand_bps);
-              ++distinct_fresh_paths;
+              accumulate(fresh_demand, record.demand_bps);
             } else {
               accumulator.stale_bps = sat_add(accumulator.stale_bps, record.demand_bps);
-              stale_demand = sat_add(stale_demand, record.demand_bps);
+              accumulate(stale_demand, record.demand_bps);
             }
           }
+          if (fresh_path) ++distinct_fresh_paths;
         }
       }
     }
 
-    const std::uint64_t total_demand = sat_add(fresh_demand, stale_demand);
+    std::uint64_t current_demand = fresh_demand;  // what a share is a share of
+    accumulate(current_demand, anonymous_demand);
+    std::uint64_t total_demand = current_demand;
+    accumulate(total_demand, stale_demand);
     hotspot.attributed_demand_bps = fresh_demand;
-    hotspot.unattributed_demand_bps = stale_demand;
+    hotspot.unattributed_demand_bps = sat_add(anonymous_demand, stale_demand);
     hotspot.attribution_confidence_ppm =
         (total_demand == 0) ? 0u : ratio_ppm(fresh_demand, total_demand).value_or(0u);
-    if (attribution_incomplete) hotspot.attribution_confidence_ppm = 0u;
+    if (attribution_incomplete || demand_overflow) hotspot.attribution_confidence_ppm = 0u;
+    if (attribution_incomplete) hotspot.contributors_truncated = true;
 
     std::sort(accumulators.begin(), accumulators.end(), [](const Accumulator& a, const Accumulator& b) {
       if (a.fresh_bps != b.fresh_bps) return a.fresh_bps > b.fresh_bps;
@@ -784,20 +884,16 @@ FabricAssessment detect(const DecisionInput& input) {
       contributor.flow = accumulator.flow;
       contributor.path = accumulator.path;
       contributor.demand_bps = accumulator.fresh_bps;
-      contributor.share_ppm = ratio_ppm(accumulator.fresh_bps, fresh_demand).value_or(0u);
+      contributor.share_ppm = ratio_ppm(accumulator.fresh_bps, current_demand).value_or(0u);
       contributor.fresh = true;
       contributor.observed_at = accumulator.observed_at;
       hotspot.contributors.push_back(contributor);
     }
-    std::sort(hotspot.contributors.begin(), hotspot.contributors.end(),
-              [](const Contributor& a, const Contributor& b) {
-                if (a.share_ppm != b.share_ppm) return a.share_ppm > b.share_ppm;
-                if (a.flow != b.flow) return a.flow < b.flow;
-                return a.path < b.path;
-              });
+    // The contributors are in the order of their demand; the shares are rounded and would rank
+    // unequal demands as equal.
 
     const bool attribution_usable =
-        paths_ok && traffic_ok && !attribution_incomplete &&
+        paths_ok && traffic_ok && !attribution_incomplete && !demand_overflow &&
         hotspot.attribution_confidence_ppm >= thresholds.min_attribution_confidence_ppm;
 
     if (attribution_usable && !hotspot.contributors.empty() &&
@@ -809,32 +905,39 @@ FabricAssessment detect(const DecisionInput& input) {
     }
 
     if (attribution_usable) {
-      auth.grant(AuthorityDomain::Attribution, "fresh contributor evidence",
+      state(hotspot, fabric_attribution, AuthorityDomain::Attribution, true, "fresh contributor evidence",
             "share=" + std::to_string(hotspot.contributors.empty()
                                           ? 0u
                                           : hotspot.contributors.front().share_ppm));
     } else {
-      auth.deny(AuthorityDomain::Attribution,
-           attribution_incomplete ? "contributor population exceeded the bound"
-                                  : "contributor evidence missing, stale or below the confidence floor");
+      state(hotspot, fabric_attribution, AuthorityDomain::Attribution, false,
+            attribution_incomplete ? "contributor population exceeded the bound"
+            : demand_overflow
+                ? "contributor demand exceeds the representable range"
+                : "contributor evidence missing, stale or below the confidence floor",
+            std::string());
     }
 
     // --- persistence ---------------------------------------------------------
-    hotspot.persistent =
+    const bool window_met =
         persistence_tracked && hotspot.sample_count >= thresholds.min_persistence_samples &&
         hotspot.persistence_ms >= static_cast<Millis>(thresholds.persistence_window_ms);
-    if (hotspot.persistent) {
-      auth.grant(AuthorityDomain::Persistence, "persistence window met",
-            "ms=" + std::to_string(hotspot.persistence_ms) + " samples=" +
-                std::to_string(hotspot.sample_count));
-    } else {
-      auth.deny(AuthorityDomain::Persistence, "persistence window not met",
-           "ms=" + std::to_string(hotspot.persistence_ms) + " samples=" +
-               std::to_string(hotspot.sample_count));
+    // A saturation whose extent is unknown is not confirmed, however long it lasts: it stays a
+    // candidate and the verdict stays unknown.
+    hotspot.persistent = window_met && hotspot.scope != CongestionScope::Unknown;
+    state(hotspot, fabric_persistence, AuthorityDomain::Persistence, window_met,
+          window_met ? "persistence window met" : "persistence window not met",
+          "ms=" + std::to_string(hotspot.persistence_ms) + " samples=" +
+              std::to_string(hotspot.sample_count));
+    if (!window_met && (hotspot.cause == SaturationCause::QueueBuildup ||
+                        hotspot.cause == SaturationCause::BufferExhaustion)) {
+      // Occupancy pressure with headroom on capacity that has not lasted (yet).
+      hotspot.cause = SaturationCause::Microburst;
     }
-
     hotspot.severity = bands.classify(hotspot.peak_pressure_ppm);
-    if (hotspot.persistent) {
+    // The bands may begin above the queue or buffer threshold; saturation is never "no severity".
+    if (hotspot.severity == Severity::None) hotspot.severity = Severity::Low;
+    if (window_met) {
       const auto quadruple = static_cast<Millis>(thresholds.persistence_window_ms) *
                              static_cast<Millis>(4);
       if (hotspot.persistence_ms >= quadruple &&
@@ -848,7 +951,7 @@ FabricAssessment detect(const DecisionInput& input) {
     if (!policy_live) {
       hotspot.remediation = RemediationState::Suppressed;
       hotspot.suppression_reason = "no live policy: mitigation is not authorised";
-    } else if (!hotspot.persistent) {
+    } else if (!window_met) {
       hotspot.remediation = RemediationState::NotApplicable;
       hotspot.suppression_reason = "persistence window not met: reported as a candidate only";
     } else if (hotspot.scope == CongestionScope::Unknown) {
@@ -891,7 +994,17 @@ FabricAssessment detect(const DecisionInput& input) {
 
     hotspot.binding = result.binding;
 
+    if (hotspot.scope == CongestionScope::Unknown) ++unlocalized_count;
     if (hotspot.persistent) {
+      ++confirmed_count;
+      if (hotspot.scope == CongestionScope::Localized) ++localized_count;
+      if (hotspot.scope == CongestionScope::Regional) ++regional_count;
+      if (hotspot.scope == CongestionScope::Global) ++global_count;
+      confirmed_share = sat_add(confirmed_share, static_cast<std::uint64_t>(hotspot.share_ppm));
+      if (hotspot.scope == CongestionScope::Regional &&
+          hotspot.share_ppm > budget.max_scope_share_ppm) {
+        oversized_region = true;
+      }
       if (result.hotspots.size() < Limits::kMaxHotspots) {
         result.hotspots.push_back(std::move(hotspot));
       } else {
@@ -921,66 +1034,94 @@ FabricAssessment detect(const DecisionInput& input) {
   }
 
   // --- fabric verdict --------------------------------------------------------
-  if (result.hotspots.empty()) {
-    result.scope = CongestionScope::None;
-    result.scope_reason = result.candidates.empty()
-                              ? "no resource is saturated in the admissible evidence"
-                              : "saturation observed but not yet persistent: no confirmed hotspot";
-  } else {
-    CongestionScope widest = CongestionScope::None;
-    for (const Hotspot& hotspot : result.hotspots) {
-      if (static_cast<std::uint8_t>(hotspot.scope) > static_cast<std::uint8_t>(widest)) {
-        widest = hotspot.scope;
-      }
-    }
-    result.scope = widest;
-    std::size_t localized = 0;
-    std::size_t global = 0;
-    for (const Hotspot& hotspot : result.hotspots) {
-      if (hotspot.scope == CongestionScope::Localized) ++localized;
-      if (hotspot.scope == CongestionScope::Global) ++global;
-    }
-    if (global > 0) {
-      result.scope_reason = "locality has broken: " + std::to_string(global) +
-                            " hotspot(s) span the fabric";
-    } else if (localized > 1) {
-      result.scope_reason = std::to_string(localized) +
-                            " simultaneous localized hotspots, no fabric-wide saturation";
+  if (confirmed_count == 0) {
+    if (unlocalized_count > 0) {
+      result.scope = CongestionScope::Unknown;
+      result.scope_reason = "saturation has no healthy, evidence-backed neighbour to compare against: "
+                            "its extent is not known";
     } else {
-      result.scope_reason = "congestion is confined to a bounded set of resources";
+      result.scope = CongestionScope::None;
+      result.scope_reason = saturated_count == 0
+                                ? "no resource is saturated in the admissible evidence"
+                                : "saturation observed but not yet persistent: no confirmed hotspot";
     }
-    result.localization_proven = localized > 0;
+  } else {
+    if (global_count > 0) {
+      result.scope = CongestionScope::Global;
+      result.scope_reason = "locality has broken: " + std::to_string(global_count) +
+                            " hotspot(s) span the fabric";
+    } else if (regional_count > 0) {
+      result.scope = CongestionScope::Regional;
+      result.scope_reason = std::to_string(regional_count) +
+                            " hotspot(s) reach beyond the local bounds, no fabric-wide saturation";
+    } else {
+      result.scope = CongestionScope::Localized;
+      result.scope_reason =
+          localized_count > 1 ? std::to_string(localized_count) +
+                                    " simultaneous localized hotspots, no fabric-wide saturation"
+                              : std::string("congestion is confined to a bounded set of resources");
+    }
+    if (unlocalized_count > 0) {
+      result.scope_reason += "; the extent of " + std::to_string(unlocalized_count) +
+                             " further saturated set(s) is not known";
+    }
+    result.localization_proven = localized_count > 0;
   }
 
   // --- escalation semantics --------------------------------------------------
-  {
-    std::uint64_t hotspot_share = 0;
-    for (const Hotspot& hotspot : result.hotspots) {
-      hotspot_share = sat_add(hotspot_share, static_cast<std::uint64_t>(hotspot.share_ppm));
-    }
-    if (result.scope == CongestionScope::Global) {
+  if (confirmed_count > 0) {
+    if (global_count > 0) {
       result.escalation_required = true;
       result.escalation_reason = "a hotspot spans the fabric: global congestion ownership applies";
-    } else if (result.global_share_ppm >= thresholds.global_share_ppm && !result.hotspots.empty()) {
+    } else if (result.global_share_ppm >= thresholds.global_share_ppm) {
       result.escalation_required = true;
       result.escalation_reason = "aggregate saturated capacity share exceeds the global threshold";
-    } else if (result.hotspots.size() > budget.max_intents_per_plan &&
-               hotspot_share >= budget.max_plan_scope_share_ppm) {
+    } else if (oversized_region) {
+      result.escalation_required = true;
+      result.escalation_reason = "a regional hotspot exceeds the per-intent mitigation budget";
+    } else if ((confirmed_count > 1 && confirmed_share > budget.max_plan_scope_share_ppm) ||
+               (confirmed_count > budget.max_intents_per_plan &&
+                confirmed_share >= budget.max_plan_scope_share_ppm)) {
       result.escalation_required = true;
       result.escalation_reason =
           "simultaneous hotspot scope exceeds the whole-plan mitigation budget";
     }
   }
 
-  if (result.escalation_required) {
-    auth.deny(AuthorityDomain::MitigationBudget, "local mitigation cannot cover the observed scope");
-  } else {
-    auth.grant(AuthorityDomain::MitigationBudget, "observed scope fits the mitigation budget");
-  }
+  // --- authority: the findings of the fabric, then those of each hotspot -----
+  const AuthorityVector shared = result.authority;
+  const auto finish = [&result, &shared](AuthorityVector& target, const AuthorityVector& own) {
+    AuthorityVector complete = shared;
+    for (const AuthorityGrant& grant : own.grants()) {
+      if (grant.granted) {
+        complete.grant(grant.domain, grant.reason, grant.binding);
+      } else {
+        complete.deny(grant.domain, grant.reason, grant.binding);
+      }
+    }
+    if (result.escalation_required) {
+      complete.deny(AuthorityDomain::MitigationBudget, "local mitigation cannot cover the observed scope");
+    } else {
+      complete.grant(AuthorityDomain::MitigationBudget, "observed scope fits the mitigation budget");
+    }
+    complete.seal();
+    target = std::move(complete);
+  };
+  for (Hotspot& hotspot : result.hotspots) finish(hotspot.authority, hotspot.authority);
+  for (Hotspot& candidate : result.candidates) finish(candidate.authority, candidate.authority);
 
-  result.authority.seal();
-  for (Hotspot& hotspot : result.hotspots) hotspot.authority = result.authority;
-  for (Hotspot& candidate : result.candidates) candidate.authority = result.authority;
+  AuthorityVector findings;
+  const auto report = [&findings](AuthorityDomain domain, const Finding& finding) {
+    if (!finding.stated) return;
+    if (finding.granted) {
+      findings.grant(domain, finding.reason, finding.binding);
+    } else {
+      findings.deny(domain, finding.reason, finding.binding);
+    }
+  };
+  report(AuthorityDomain::Attribution, fabric_attribution);
+  report(AuthorityDomain::Persistence, fabric_persistence);
+  finish(result.authority, findings);
   return result;
 }
 

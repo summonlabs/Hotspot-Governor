@@ -37,6 +37,10 @@ Status SignalSnapshot::build() {
       return Status::failure(ErrorCode::InvalidArgument,
                              "duplicate signal record for " + record.resource.hex());
     }
+    if (record.quality > TelemetryQuality::Healthy) {
+      return Status::failure(ErrorCode::InvalidArgument,
+                             "undefined telemetry quality for " + record.resource.hex());
+    }
     if (record.confidence_ppm > kPpmScale) {
       return Status::failure(ErrorCode::OutOfRange,
                              "confidence above 1e6 for " + record.resource.hex());

@@ -50,6 +50,7 @@ struct BenchResult {
   double generation_ms = 0;
   CongestionScope scope = CongestionScope::Unknown;
   bool escalation = false;
+  std::string failure;  // empty when every round did the work the case names
 };
 
 BenchResult run_case(const BenchCase& bench_case) {
@@ -66,6 +67,10 @@ BenchResult run_case(const BenchCase& bench_case) {
   config.global_congestion = bench_case.global_congestion;
 
   SyntheticFabric fabric(config);
+  if (!fabric.build_ok()) {
+    result.failure = "population cannot be built: " + fabric.build_status().text();
+    return result;
+  }
 
   // The measured path is the real one: framed admission through a governor,
   // then evaluation. Fabric generation is excluded and reported separately.
@@ -76,7 +81,7 @@ BenchResult run_case(const BenchCase& bench_case) {
 
   const Millis base = config.base_time;
   if (!governor.recover(base).ok() || !governor.install_epoch(CoordinatorEpoch::from(1), BootId::from(1), base).ok()) {
-    result.name += " (setup-failed)";
+    result.failure = "setup failed";
     return result;
   }
   HelloPayload hello;
@@ -87,7 +92,7 @@ BenchResult run_case(const BenchCase& bench_case) {
   hello.name = "bench";
   WelcomePayload welcome;
   if (!governor.register_publisher(hello, base, welcome).ok()) {
-    result.name += " (setup-failed)";
+    result.failure = "setup failed";
     return result;
   }
 
@@ -156,6 +161,24 @@ BenchResult run_case(const BenchCase& bench_case) {
   }
   result.total_ms = work_ms;
   result.generation_ms = generation_ms;
+
+  // The last decision has to be the one the population was generated for,
+  // otherwise the time above was not spent on the work the table names.
+  std::uint64_t observed_hotspots = 0;
+  for (const ResourceId id : fabric.saturated_resources()) {
+    if (fabric.signals().find(id) != nullptr) ++observed_hotspots;
+  }
+  if (result.rejected != 0) {
+    result.failure = "frames were refused";
+  } else if (bench_case.evidence_density_ppm < Thresholds{}.min_coverage_ppm) {
+    if (result.scope != CongestionScope::Unknown) result.failure = "sparse evidence was believed";
+  } else if (bench_case.global_congestion) {
+    if (result.scope != CongestionScope::Global || !result.escalation || result.intents != 1) {
+      result.failure = "global congestion was not escalated";
+    }
+  } else if (result.scope == CongestionScope::Unknown || result.hotspots != observed_hotspots) {
+    result.failure = "expected " + std::to_string(observed_hotspots) + " hotspots";
+  }
   return result;
 }
 
@@ -198,7 +221,11 @@ int main(int argc, char** argv) {
   bool quick = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (arg == "--quick") quick = true;
+    if (arg != "--quick") {
+      std::fprintf(stderr, "unknown option: %s\nusage: hgm_bench [--quick]\n", arg.c_str());
+      return 2;
+    }
+    quick = true;
   }
 
   std::printf("Hotspot Governor %s benchmark — SYNTHETIC populations only\n",
@@ -213,6 +240,7 @@ int main(int argc, char** argv) {
   std::printf("%-14s %10s %10s %6s %9s %9s %10s %12s %10s\n", "----", "---------", "-----", "-----",
               "--------", "-------", "--------", "-------", "-----------");
 
+  bool failed = false;
   double worst = 0;
   std::string worst_case;
   for (const BenchCase& bench_case : cases) {
@@ -232,6 +260,10 @@ int main(int argc, char** argv) {
     std::printf("               scope=%s escalation=%s rejected=%llu generation_ms=%.2f\n",
                 std::string(to_string(result.scope)).c_str(), result.escalation ? "yes" : "no",
                 static_cast<unsigned long long>(result.rejected), result.generation_ms);
+    if (!result.failure.empty()) {
+      failed = true;
+      std::printf("               FAILED: %s\n", result.failure.c_str());
+    }
     if (per_evaluation > worst) {
       worst = per_evaluation;
       worst_case = result.name;
@@ -239,5 +271,9 @@ int main(int argc, char** argv) {
   }
   std::printf("\nworst case: %s at %.3f ms per evaluation (SYNTHETIC)\n", worst_case.c_str(), worst);
   std::printf("no physical-network measurement is made or implied by this harness\n");
-  return 0;
+  if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+    std::fprintf(stderr, "the output could not be written\n");
+    return 1;
+  }
+  return failed ? 1 : 0;
 }

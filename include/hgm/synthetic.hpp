@@ -72,6 +72,7 @@ struct SyntheticConfig {
   std::uint64_t saturated_demand_bps = 900000;
   std::uint64_t healthy_demand_bps = 1000;
   std::uint32_t policy_ttl_ms = 60000;
+  // Selects which resources a density below 1e6 leaves out.
   std::uint64_t seed = 0x5EED1234ull;
   Millis base_time = 1000;
 };

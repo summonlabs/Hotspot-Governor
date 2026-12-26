@@ -71,16 +71,34 @@ class Coordinator {
   void wait_for_admissions(std::uint64_t count);
 
  private:
+  // The thread of the connection uses the socket, incarnation, boot, epoch and
+  // answered alone. The flags and the publisher are read by other connections
+  // and change under the coordinator mutex.
   struct Connection {
     Socket socket;
     std::thread thread;
     std::atomic<bool> stopping{false};
     PublisherId publisher{};
+    Incarnation incarnation{};
+    BootId boot{};
+    CoordinatorEpoch epoch{};
     bool registered = false;
+    // A newer connection has registered the same publisher.
+    bool replaced = false;
+    // The governor is being told about this publisher; others for it wait.
+    bool changing = false;
+    // The last thing sent must still be read by the peer.
+    bool answered = false;
   };
 
   void accept_loop();
   void connection_loop(const std::shared_ptr<Connection>& connection);
+  void serve(Connection& connection);
+  bool greet(Connection& connection, const Frame& frame);
+  void refuse_and_end(Connection& connection, ErrorCode code, const std::string& detail);
+  bool refuse(Connection& connection, ErrorCode code, const std::string& detail);
+  bool send_rejected(Socket& socket, ErrorCode code, const std::string& detail);
+  void wait_for_turn(std::unique_lock<std::mutex>& lock, const Connection& connection);
   void forget(const std::shared_ptr<Connection>& connection);
   void notify_progress();
 
@@ -92,7 +110,13 @@ class Coordinator {
   mutable std::mutex mutex_;
   std::condition_variable progress_;
   std::vector<std::shared_ptr<Connection>> connections_;
+  // Sockets of ended sessions whose peer still has an answer to read. The accept
+  // thread takes them over; they no longer count as connections.
+  std::vector<Socket> answered_;
+  std::uint16_t port_ = 0;
   bool running_ = false;
+  // start() or stop() is under way; the next caller waits for its end.
+  bool transition_ = false;
   std::uint64_t connections_accepted_ = 0;
   std::uint64_t connections_refused_ = 0;
   std::uint64_t hellos_ = 0;

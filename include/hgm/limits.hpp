@@ -15,6 +15,8 @@ struct Limits {
   // Topology
   static constexpr std::size_t kMaxResources = 1u << 20;   // 1,048,576
   static constexpr std::size_t kMaxRegions = 1u << 16;     // 65,536
+  // Sum of the nesting depths of all regions.
+  static constexpr std::size_t kMaxRegionChainEntries = 1u << 24;  // 16,777,216
   static constexpr std::size_t kMaxLinks = 1u << 21;       // 2,097,152
   static constexpr std::size_t kMaxNeighborsPerResource = 4096;
   static constexpr std::size_t kMaxResourceNameBytes = 128;

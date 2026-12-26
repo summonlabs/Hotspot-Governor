@@ -69,6 +69,7 @@ class TopologySnapshot {
     valid_until_ = until;
   }
   bool fresh_at(Millis now) const noexcept {
+    if (now < valid_from_) return false;
     if (valid_until_ == 0) return true;
     return now <= valid_until_;
   }
@@ -108,7 +109,7 @@ class TopologySnapshot {
   std::vector<std::uint32_t> neighbor_offsets_;
   std::vector<ResourceId> neighbor_ids_;
 
-  // Region chains, CSR form, parallel to resources_.
+  // Region chains, CSR form, parallel to regions_.
   std::vector<std::uint32_t> chain_offsets_;
   std::vector<RegionId> chain_ids_;
 

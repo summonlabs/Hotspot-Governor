@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "hgm/byteio.hpp"
@@ -76,6 +77,27 @@ Status check_count(std::uint32_t count, std::size_t limit, const char* what) {
     return Status::failure(ErrorCode::BoundExceeded, std::string(what) + " count exceeds limit");
   }
   return Status::success();
+}
+
+// The readers bound every text; a longer one would be sent and then refused.
+Status check_text(const std::string& text, const char* what) {
+  if (text.size() > Limits::kMaxTextBytes) {
+    return Status::failure(ErrorCode::BoundExceeded, std::string(what) + " exceeds the text limit");
+  }
+  return Status::success();
+}
+
+bool defined_kind(std::uint8_t kind) noexcept {
+  return kind <= static_cast<std::uint8_t>(ResourceKind::Optical) ||
+         kind == static_cast<std::uint8_t>(ResourceKind::Other);
+}
+
+bool defined_quality(std::uint8_t quality) noexcept {
+  return quality <= static_cast<std::uint8_t>(TelemetryQuality::Healthy);
+}
+
+Status undefined_value(const char* what) {
+  return Status::failure(ErrorCode::MalformedFrame, std::string(what) + " has an undefined value");
 }
 
 }  // namespace
@@ -294,6 +316,7 @@ Status decode_topology_payload(std::span<const std::byte> payload, TopologySnaps
         !reader.text_field(Limits::kMaxResourceNameBytes, name)) {
       return Status::failure(ErrorCode::TruncatedFrame, "topology resource entry truncated");
     }
+    if (!defined_kind(kind)) return undefined_value("resource kind");
     snapshot.add_resource(ResourceId{id}, RegionId{region}, static_cast<ResourceKind>(kind),
                           std::move(name));
   }
@@ -369,6 +392,7 @@ Status decode_capacity_payload(std::span<const std::byte> payload, CapacitySnaps
         !reader.u64(buffer_limit) || !reader.u8(usable)) {
       return Status::failure(ErrorCode::TruncatedFrame, "capacity entry truncated");
     }
+    if (usable > 1) return undefined_value("usable flag");
     ResourceCapacity& entry = snapshot.add(ResourceId{resource});
     entry.capacity_units = capacity;
     entry.queue_limit_units = queue_limit;
@@ -443,6 +467,7 @@ Status decode_signals_payload(std::span<const std::byte> payload, SignalSnapshot
         !reader.u8(quality) || !reader.i64(record.observed_at)) {
       return Status::failure(ErrorCode::TruncatedFrame, "signal record truncated");
     }
+    if (!defined_quality(quality)) return undefined_value("telemetry quality");
     record.resource = ResourceId{resource};
     record.quality = static_cast<TelemetryQuality>(quality);
     snapshot.add(record.resource) = record;
@@ -571,6 +596,7 @@ Status decode_traffic_payload(std::span<const std::byte> payload, TrafficSnapsho
         !reader.i64(observed_at)) {
       return Status::failure(ErrorCode::TruncatedFrame, "traffic record truncated");
     }
+    if (!defined_quality(quality)) return undefined_value("telemetry quality");
     TrafficRecord& record = snapshot.add(FlowId{flow}, PathId{path});
     record.demand_bps = demand;
     record.quality = static_cast<TelemetryQuality>(quality);
@@ -684,6 +710,7 @@ Status decode_policy_payload(std::span<const std::byte> payload, PolicySnapshot&
     if (!reader.u8(flag)) {
       return Status::failure(ErrorCode::TruncatedFrame, "policy budget flags truncated");
     }
+    if (flag > 1) return undefined_value("policy flag");
   }
   budget.allow_flow_relocation = flags[0] != 0;
   budget.allow_path_rebalance = flags[1] != 0;
@@ -711,6 +738,8 @@ Status decode_policy_payload(std::span<const std::byte> payload, PolicySnapshot&
 
 Status encode_hello(const HelloPayload& payload, std::vector<std::byte>& out) {
   out.clear();
+  const Status status = check_text(payload.name, "publisher name");
+  if (!status.ok()) return status;
   ByteWriter writer(out);
   writer.u64(payload.publisher.value());
   writer.u64(payload.incarnation.value());
@@ -740,6 +769,8 @@ Status decode_hello(std::span<const std::byte> payload, HelloPayload& out) {
 
 Status encode_welcome(const WelcomePayload& payload, std::vector<std::byte>& out) {
   out.clear();
+  const Status status = check_text(payload.name, "coordinator name");
+  if (!status.ok()) return status;
   ByteWriter writer(out);
   writer.u64(payload.epoch.value());
   writer.u64(payload.coordinator_boot.value());
@@ -766,7 +797,8 @@ Status encode_rejected(const RejectedPayload& payload, std::vector<std::byte>& o
   out.clear();
   ByteWriter writer(out);
   writer.u32(static_cast<std::uint32_t>(payload.code));
-  writer.text_field(payload.reason);
+  // A refusal must arrive: a reason above the bound is cut, not refused.
+  writer.text_field(std::string_view(payload.reason).substr(0, Limits::kMaxTextBytes));
   return Status::success();
 }
 
@@ -775,6 +807,10 @@ Status decode_rejected(std::span<const std::byte> payload, RejectedPayload& out)
   std::uint32_t code = 0;
   if (!reader.u32(code) || !reader.text_field(Limits::kMaxTextBytes, out.reason)) {
     return Status::failure(ErrorCode::TruncatedFrame, "rejected payload truncated");
+  }
+  if (code == static_cast<std::uint32_t>(ErrorCode::Ok) ||
+      to_string(static_cast<ErrorCode>(code)) == "unknown") {
+    return undefined_value("refusal code");
   }
   out.code = static_cast<ErrorCode>(code);
   return require_end(reader);

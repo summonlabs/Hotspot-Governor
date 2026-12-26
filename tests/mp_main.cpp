@@ -111,7 +111,12 @@ HGM_TEST(mp, a_publisher_process_feeds_a_coordinator_process) {
   // signals and traffic, so several evaluations must complete.
   HGM_CHECK(hgmt::wait_for_line(coordinator_log, "EVAL n="));
   HGM_CHECK(hgmt::wait_for_line(coordinator_log, "STATUS admitted="));
-  const std::uint64_t admitted = number_field(coordinator_log, "STATUS", "admitted");
+  // The status line is written again with every change: wait for the sixth frame, not for the first.
+  std::uint64_t admitted = number_field(coordinator_log, "STATUS", "admitted");
+  for (unsigned attempt = 0; attempt < 1500 && admitted < 6; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    admitted = number_field(coordinator_log, "STATUS", "admitted");
+  }
   HGM_CHECK(admitted >= 6);
   HGM_CHECK_EQ(number_field(coordinator_log, "STATUS", "refused"), 0ull);
   coordinator.kill();
@@ -216,7 +221,8 @@ HGM_TEST(mp, coordinator_restart_advances_the_epoch_and_keeps_history) {
   {
     hgmt::ChildProcess coordinator;
     port = start_coordinator(coordinator, first_log,
-                             {"--state-dir", state_dir.string(), "--exit-after-evals", "3"});
+                             // Six rounds publish sixteen frames, and each of them is evaluated.
+                             {"--state-dir", state_dir.string(), "--exit-after-evals", "16"});
     HGM_CHECK(port != 0);
     first_epoch = field_of(first_log, "READY", "epoch");
     HGM_CHECK(!first_epoch.empty());

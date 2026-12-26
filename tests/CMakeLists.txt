@@ -41,3 +41,26 @@ if(HGM_BUILD_MULTIPROCESS_TESTS AND HGM_BUILD_TOOLS)
   set_tests_properties(hgm_multiprocess PROPERTIES ENVIRONMENT
     "HGM_COORDINATOR_BIN=$<TARGET_FILE:hgm_coordinator>;HGM_PUBLISHER_BIN=$<TARGET_FILE:hgm_publisher>")
 endif()
+
+# One case for each documented promise that was once broken.
+foreach(part storage network governor rules tools)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_contract_${part}.cpp")
+    set(target hgm_contract_${part})
+    add_executable(${target} testing.cpp main.cpp process.cpp test_contract_${part}.cpp)
+    target_link_libraries(${target} PRIVATE hotspot_governor)
+    target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(${target} PRIVATE ${HGM_WARNINGS})
+    if(HGM_BUILD_TOOLS)
+      target_compile_definitions(${target} PRIVATE
+        HGM_CLI_EXE="$<TARGET_FILE:hgm_cli>"
+        HGM_COORDINATOR_EXE="$<TARGET_FILE:hgm_coordinator>"
+        HGM_PUBLISHER_EXE="$<TARGET_FILE:hgm_publisher>")
+      add_dependencies(${target} hgm_cli hgm_coordinator hgm_publisher)
+    endif()
+    if(HGM_BUILD_BENCH)
+      target_compile_definitions(${target} PRIVATE HGM_BENCH_EXE="$<TARGET_FILE:hgm_bench>")
+      add_dependencies(${target} hgm_bench)
+    endif()
+    add_test(NAME ${target} COMMAND ${target})
+  endif()
+endforeach()

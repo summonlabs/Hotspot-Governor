@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,7 +29,7 @@ struct MitigationIntent {
   std::vector<ResourceId> affected_resources;
   std::vector<PathId> affected_paths;
   std::vector<FlowId> affected_flows;
-  bool affected_truncated = false;
+  bool affected_truncated = false;  // more neighbours or contributors exist than are listed
 
   std::int64_t rate_delta_ppm = 0;
   std::uint32_t rate_delta_bounded_ppm = 0;
@@ -51,6 +52,7 @@ struct MitigationIntent {
 struct InterventionPlan {
   std::vector<MitigationIntent> intents;
   std::vector<SuppressedAction> suppressed;
+  std::size_t suppressed_omitted = 0;  // refusals beyond Limits::kMaxSuppressedEntries
   AuthorityVector authority;
   EvidenceBinding binding{};
 

@@ -45,7 +45,7 @@ enum class CongestionScope : std::uint8_t {
   Unknown = 0,    // inadmissible evidence: localization cannot be asserted
   None = 1,       // evidence is sufficient and nothing is saturated
   Localized = 2,  // confined to one region and a bounded share of the fabric
-  Regional = 3,   // spans more than one region but is not fabric-wide
+  Regional = 3,   // beyond one region or beyond the local share, but not fabric-wide
   Global = 4,     // locality has broken: saturation is fabric-wide
 };
 

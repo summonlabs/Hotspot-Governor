@@ -35,6 +35,12 @@ class Engine {
   // state and identical config.
   Decision decide(const DecisionInput& input);
 
+  // The same evaluation with the caller's finding about the publishers of the
+  // evidence. Only a caller that owns the publisher registry can tell whether
+  // they are still alive; without it the decision states whether the evidence
+  // names a publisher incarnation at all.
+  Decision decide(const DecisionInput& input, const AuthorityGrant& publishers);
+
   SaturationTracker& tracker() noexcept { return tracker_; }
   const SaturationTracker& tracker() const noexcept { return tracker_; }
 

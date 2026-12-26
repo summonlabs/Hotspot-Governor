@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "hgm/error.hpp"
 #include "hgm/frame.hpp"
@@ -31,7 +32,14 @@ class Socket {
 
   bool valid() const noexcept;
   void close() noexcept;
+  // Ends both directions and wakes a thread that waits in a call on this socket.
   void shutdown_both() noexcept;
+  // Ends the sending direction only: the peer reads what was sent and then a
+  // clean close.
+  void finish_sending() noexcept;
+  // Reads and drops what has already arrived, without waiting. Returns false
+  // once the peer has closed, the connection failed or the budget is used up.
+  bool discard_received(std::size_t& budget) noexcept;
   std::intptr_t native_handle() const noexcept { return handle_; }
 
   // Receive timeout in milliseconds. 0 disables the timeout.
@@ -45,9 +53,20 @@ class Socket {
  private:
   friend class Listener;
   friend Result<Socket> connect_to(const Endpoint&, std::uint32_t);
+  friend Result<Frame> receive_frame(Socket&);
   explicit Socket(std::intptr_t handle) noexcept : handle_(handle) {}
 
+  // The part of a frame that had arrived when a receive timeout elapsed. The
+  // next receive_frame() continues with it.
+  struct PartialFrame {
+    std::vector<std::byte> header;
+    Frame frame;
+    std::size_t received = 0;
+  };
+
   std::intptr_t handle_ = -1;
+  std::uint32_t receive_timeout_ms_ = 0;
+  PartialFrame partial_{};
 };
 
 class Listener {
@@ -77,12 +96,15 @@ class Listener {
   std::uint16_t bound_port_ = 0;
 };
 
+// Connects within timeout_ms; 0 waits as long as the platform does.
 Result<Socket> connect_to(const Endpoint& endpoint, std::uint32_t timeout_ms = 5000);
 
 // Reads a frame from a blocking socket: exactly the header, then exactly the
 // declared payload, verifying both CRCs. Returns ErrorCode::Timeout when the
 // receive timeout elapses before a full header arrives, and
-// ErrorCode::ConnectionClosed when the peer closes cleanly.
+// ErrorCode::ConnectionClosed when the peer closes cleanly. After a timeout the
+// bytes that had arrived are kept and the next call continues the same frame. A
+// connection that ends inside a frame is reported as ErrorCode::TruncatedFrame.
 Result<Frame> receive_frame(Socket& socket);
 
 Status send_frame(Socket& socket, const Frame& frame);

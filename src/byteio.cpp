@@ -64,7 +64,7 @@ bool ByteReader::u16(std::uint16_t& out) noexcept {
   if (!take(2, bytes)) return false;
   std::uint16_t value = 0;
   for (std::size_t i = 0; i < 2; ++i) {
-    value |= static_cast<std::uint16_t>(static_cast<std::uint8_t>(bytes[i])) << (8 * i);
+    value = static_cast<std::uint16_t>(value | (static_cast<std::uint8_t>(bytes[i]) << (8 * i)));
   }
   out = value;
   return true;

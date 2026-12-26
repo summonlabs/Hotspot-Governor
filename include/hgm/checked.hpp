@@ -56,30 +56,59 @@ constexpr bool fits_uint32(std::uint64_t value) noexcept {
   return value <= static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max());
 }
 
+// floor(rem * 1e6 / whole) for rem < whole, exact for every 64-bit input. "exact" tells whether the
+// division left no remainder.
+inline std::uint64_t remainder_ppm(std::uint64_t rem, std::uint64_t whole, bool& exact) noexcept {
+  std::uint64_t scaled = 0;
+  if (mul_ok<std::uint64_t>(rem, kPpmScale, scaled)) {
+    exact = scaled % whole == 0;
+    return scaled / whole;
+  }
+  // rem * 1e6 does not fit into 64 bits: multiply bit by bit and divide along the way.
+  std::uint64_t quotient = 0;
+  std::uint64_t left = 0;  // always below whole
+  const auto add = [&quotient, &left, whole](std::uint64_t value) {
+    if (left >= whole - value) {
+      left -= whole - value;
+      ++quotient;
+    } else {
+      left += value;
+    }
+  };
+  for (std::uint64_t bit = 1ull << 19; bit != 0; bit >>= 1) {
+    quotient <<= 1;
+    if (left != 0) add(left);
+    if ((kPpmScale & bit) != 0) add(rem);
+  }
+  exact = left == 0;
+  return quotient;
+}
+
 // part/whole expressed in parts-per-million, saturated at UINT32_MAX when the
 // ratio is out of representable range. Returns nullopt when whole == 0.
 inline std::optional<std::uint32_t> ratio_ppm(std::uint64_t part, std::uint64_t whole) noexcept {
   if (whole == 0) return std::nullopt;
-  // Compute in 128-bit-free fashion: part * 1e6 may overflow 64-bit for very
-  // large parts, so reduce first.
+  // part * 1e6 may overflow 64-bit for very large parts, so reduce first.
   const std::uint64_t q = part / whole;
   if (q >= static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
     return std::numeric_limits<std::uint32_t>::max();
   }
-  const std::uint64_t rem = part % whole;
-  // rem < whole <= UINT64_MAX; rem * 1e6 could still overflow if whole is huge.
-  std::uint64_t scaled = 0;
-  if (!mul_ok<std::uint64_t>(rem, kPpmScale, scaled)) {
-    // Fall back to a division-based approximation that cannot overflow.
-    scaled = (rem / whole) * kPpmScale;  // always 0 here, keeps the branch honest
-    scaled = static_cast<std::uint64_t>(static_cast<long double>(rem) * 1e6L /
-                                        static_cast<long double>(whole));
-  }
-  const std::uint64_t total = q * kPpmScale + scaled / whole;
+  bool exact = false;
+  const std::uint64_t total = q * kPpmScale + remainder_ppm(part % whole, whole, exact);
   if (total > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
     return std::numeric_limits<std::uint32_t>::max();
   }
   return static_cast<std::uint32_t>(total);
+}
+
+// Like ratio_ppm, but rounded up. For a value that is held against a budget: a share that is
+// rounded down would pass a budget it exceeds.
+inline std::optional<std::uint32_t> ratio_ppm_ceil(std::uint64_t part, std::uint64_t whole) noexcept {
+  const std::optional<std::uint32_t> floor = ratio_ppm(part, whole);
+  if (!floor.has_value() || *floor == std::numeric_limits<std::uint32_t>::max()) return floor;
+  bool exact = false;
+  static_cast<void>(remainder_ppm(part % whole, whole, exact));
+  return exact ? *floor : *floor + 1u;
 }
 
 // Percentage of a bound, clamped to [0, 100].

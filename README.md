@@ -193,6 +193,7 @@ hgm_publisher  --host 127.0.0.1 --port P --name NAME --incarnation N --boot N
 * **5 multiprocess tests** that start real OS processes which talk over real
   loopback TCP with the framed protocol, and hard-kill a publisher with
   `TerminateProcess` (SIGKILL on POSIX) mid-stream.
+* One case for each documented promise that was once broken (`hgm_contract_*`).
 * Hard process kill, publisher loss detection, fresh incarnation fencing, stale
   incarnation refusal, unknown-epoch refusal, coordinator restart with epoch
   advancement and stale-epoch refusal after restart.

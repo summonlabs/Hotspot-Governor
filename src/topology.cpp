@@ -3,6 +3,8 @@
 #include "hgm/topology.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -76,8 +78,9 @@ Status TopologySnapshot::build() {
     writer.u32(static_cast<std::uint32_t>(links_.size()));
     for (const Link& link : links_) {
       writer.u64(link.id.value());
-      writer.u64(link.endpoint_a.value());
-      writer.u64(link.endpoint_b.value());
+      // The adjacency is undirected: both spellings are the same content.
+      writer.u64(std::min(link.endpoint_a, link.endpoint_b).value());
+      writer.u64(std::max(link.endpoint_a, link.endpoint_b).value());
     }
   }
 
@@ -114,18 +117,37 @@ Status TopologySnapshot::validate_and_index() {
       return Status::failure(ErrorCode::InvalidArgument, "region is its own parent");
     }
   }
-  // Region cycles are a structural defect: walk with a bounded step count.
+  // Region cycles are a structural defect. Every walk ends at the first region
+  // whose depth is known, so deep nesting costs no more than flat nesting.
+  constexpr std::uint32_t kNoParent = std::numeric_limits<std::uint32_t>::max();
+  constexpr std::uint32_t kInWalk = std::numeric_limits<std::uint32_t>::max();
+  std::vector<std::uint32_t> parents(regions_.size(), kNoParent);
   for (std::size_t i = 0; i < regions_.size(); ++i) {
-    RegionId cursor = regions_[i].parent;
-    std::size_t steps = 0;
-    while (cursor.valid()) {
-      if (++steps > regions_.size()) {
-        return Status::failure(ErrorCode::InvalidArgument, "region parent cycle detected");
-      }
-      const Region* parent = find_region(cursor);
-      if (parent == nullptr) break;
-      cursor = parent->parent;
+    const Region* parent = find_region(regions_[i].parent);
+    if (parent != nullptr) parents[i] = static_cast<std::uint32_t>(parent - regions_.data());
+  }
+  std::vector<std::uint32_t> depths(regions_.size(), 0u);
+  std::vector<std::uint32_t> walk;
+  std::uint64_t chain_entries = 0;
+  for (std::uint32_t i = 0; i < regions_.size(); ++i) {
+    walk.clear();
+    std::uint32_t at = i;
+    while (at != kNoParent && depths[at] == 0) {
+      depths[at] = kInWalk;
+      walk.push_back(at);
+      at = parents[at];
     }
+    if (at != kNoParent && depths[at] == kInWalk) {
+      return Status::failure(ErrorCode::InvalidArgument, "region parent cycle detected");
+    }
+    std::uint32_t depth = at == kNoParent ? 0u : depths[at];
+    for (auto it = walk.rbegin(); it != walk.rend(); ++it) {
+      depths[*it] = ++depth;
+      chain_entries += depth;
+    }
+  }
+  if (chain_entries > Limits::kMaxRegionChainEntries) {
+    return Status::failure(ErrorCode::BoundExceeded, "region nesting exceeds limit");
   }
 
   // --- resources ---
@@ -143,12 +165,27 @@ Status TopologySnapshot::validate_and_index() {
       return Status::failure(ErrorCode::UnknownRegion,
                              "resource " + resource.id.hex() + " names unknown region");
     }
+    if (resource.kind > ResourceKind::Optical && resource.kind != ResourceKind::Other) {
+      return Status::failure(ErrorCode::InvalidArgument,
+                             "resource " + resource.id.hex() + " has an undefined kind");
+    }
     if (resource.name.size() > Limits::kMaxResourceNameBytes) {
       return Status::failure(ErrorCode::BoundExceeded, "resource name exceeds limit");
     }
   }
 
   // --- links ---
+  std::vector<LinkId> link_ids;
+  link_ids.reserve(links_.size());
+  for (const Link& link : links_) link_ids.push_back(link.id);
+  std::sort(link_ids.begin(), link_ids.end());
+  if (!link_ids.empty() && !link_ids.front().valid()) {
+    return Status::failure(ErrorCode::InvalidArgument, "link id 0 is reserved");
+  }
+  const auto repeated = std::adjacent_find(link_ids.begin(), link_ids.end());
+  if (repeated != link_ids.end()) {
+    return Status::failure(ErrorCode::InvalidArgument, "duplicate link id " + repeated->hex());
+  }
   std::sort(links_.begin(), links_.end(), [](const Link& a, const Link& b) {
     const ResourceId a_lo = a.endpoint_a < a.endpoint_b ? a.endpoint_a : a.endpoint_b;
     const ResourceId b_lo = b.endpoint_a < b.endpoint_b ? b.endpoint_a : b.endpoint_b;
@@ -236,20 +273,15 @@ Status TopologySnapshot::validate_and_index() {
   }
 
   // --- region chains CSR ---
-  chain_offsets_.assign(n + 1, 0u);
+  // One chain per region: resources of a region share it, so the memory does not
+  // grow with resources times nesting depth.
+  chain_offsets_.assign(regions_.size() + 1, 0u);
   region_index_by_resource_.assign(n, 0u);
   std::vector<RegionId> chain_scratch;
-  for (std::size_t i = 0; i < n; ++i) {
-    std::size_t steps = 0;
-    RegionId cursor_id = resources_[i].region;
-    while (cursor_id.valid() && steps <= regions_.size()) {
-      chain_scratch.push_back(cursor_id);
-      const Region* entry = find_region(cursor_id);
-      if (entry == nullptr) break;
-      cursor_id = entry->parent;
-      ++steps;
-    }
-    chain_offsets_[i + 1] = static_cast<std::uint32_t>(chain_scratch.size());
+  chain_scratch.reserve(static_cast<std::size_t>(chain_entries));
+  for (std::uint32_t i = 0; i < regions_.size(); ++i) {
+    for (std::uint32_t at = i; at != kNoParent; at = parents[at]) chain_scratch.push_back(regions_[at].id);
+    chain_offsets_[i + 1u] = static_cast<std::uint32_t>(chain_scratch.size());
   }
   chain_ids_.swap(chain_scratch);
   for (std::size_t i = 0; i < n; ++i) {
@@ -296,7 +328,7 @@ std::span<const RegionId> TopologySnapshot::region_chain(ResourceId id) const {
   const auto it = std::lower_bound(resources_.begin(), resources_.end(), id,
                                    [](const Resource& entry, ResourceId key) { return entry.id < key; });
   if (it == resources_.end() || it->id != id) return {};
-  const auto index = static_cast<std::size_t>(it - resources_.begin());
+  const std::size_t index = region_index_by_resource_[static_cast<std::size_t>(it - resources_.begin())];
   const std::uint32_t begin = chain_offsets_[index];
   const std::uint32_t end = chain_offsets_[index + 1];
   return std::span<const RegionId>(chain_ids_.data() + begin, static_cast<std::size_t>(end - begin));

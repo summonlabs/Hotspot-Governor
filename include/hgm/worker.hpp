@@ -43,7 +43,10 @@ class WorkerPool {
   // Refuses new work but lets queued and active work finish.
   void stop_accepting();
 
-  // Refuses new work, then drains the queue and joins the workers.
+  // Refuses new work, then drains the queue and joins the workers. Several
+  // callers may stop the pool at the same time; each returns when it has stopped.
+  // A task that stops its own pool cannot wait for itself: the call returns at
+  // once and the next stop from outside, or the destructor, joins the workers.
   void drain_and_stop();
 
   // Refuses new work, drops queued work, waits for active tasks, joins.
@@ -77,6 +80,8 @@ class WorkerPool {
 
  private:
   void worker_loop();
+  void stop(bool drop_queue);
+  void join_workers();
 
   const std::size_t thread_count_;
   const std::size_t queue_capacity_;
@@ -90,6 +95,8 @@ class WorkerPool {
   bool started_ = false;
   bool accepting_ = false;
   bool stopping_ = false;
+  // One caller joins the threads; the others wait for its end.
+  bool joining_ = false;
 
   std::size_t active_ = 0;
   std::uint64_t completed_ = 0;

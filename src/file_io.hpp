@@ -15,14 +15,18 @@ namespace hgm {
 // Creates the directory (and parents) when missing.
 Status ensure_directory(const std::filesystem::path& directory);
 
-bool file_exists(const std::filesystem::path& path);
-std::uint64_t file_size(const std::filesystem::path& path);
+// A file that cannot be examined is an error; it never counts as missing.
+Result<bool> file_exists(const std::filesystem::path& path);
+Result<std::uint64_t> file_size(const std::filesystem::path& path);
 
 // Truncating write followed by a durability barrier.
 Status write_file_all(const std::filesystem::path& path, std::span<const std::byte> bytes);
 
 // Appends and flushes to the OS, without a durability barrier.
 Status append_file_all(const std::filesystem::path& path, std::span<const std::byte> bytes);
+
+// Durability barrier for the entries of a directory. Nothing to do on Windows.
+Status sync_directory(const std::filesystem::path& directory);
 
 // Durability barrier for an existing file.
 Status fsync_file(const std::filesystem::path& path);

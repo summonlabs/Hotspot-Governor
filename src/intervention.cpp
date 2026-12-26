@@ -25,9 +25,12 @@ struct IntentDraft {
 
 void note_suppression(InterventionPlan& plan, MitigationKind kind, HotspotId hotspot,
                       const std::string& reason) {
-  if (plan.suppressed.size() >= Limits::kMaxSuppressedEntries) return;
   for (const SuppressedAction& existing : plan.suppressed) {
     if (existing.kind == kind && existing.hotspot == hotspot) return;
+  }
+  if (plan.suppressed.size() >= Limits::kMaxSuppressedEntries) {
+    ++plan.suppressed_omitted;
+    return;
   }
   SuppressedAction action;
   action.kind = kind;
@@ -36,15 +39,19 @@ void note_suppression(InterventionPlan& plan, MitigationKind kind, HotspotId hot
   plan.suppressed.push_back(std::move(action));
 }
 
-std::uint32_t share_of(const CapacitySnapshot* capacity, const std::vector<ResourceId>& resources,
-                       std::uint64_t fabric_capacity) {
-  if (capacity == nullptr || fabric_capacity == 0) return 0;
+std::uint64_t capacity_of(const CapacitySnapshot& capacity, const std::vector<ResourceId>& resources) {
   std::uint64_t total = 0;
   for (const ResourceId id : resources) {
-    const ResourceCapacity* entry = capacity->find(id);
+    const ResourceCapacity* entry = capacity.find(id);
     if (entry != nullptr) total = sat_add(total, entry->capacity_units);
   }
-  return ratio_ppm(total, fabric_capacity).value_or(0u);
+  return total;
+}
+
+// A share that is held against a budget is rounded up; without a fabric capacity it is unknown and
+// fits no budget.
+std::uint32_t budget_share(std::uint64_t units, std::uint64_t fabric_capacity) {
+  return ratio_ppm_ceil(units, fabric_capacity).value_or(UINT32_MAX);
 }
 
 std::vector<ResourceId> sorted_unique(std::vector<ResourceId> values) {
@@ -80,7 +87,10 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
     plan.authority.seal();
     return plan;
   }
-  if (assessment.binding.topology.valid() && assessment.binding.topology != topology->id()) {
+  // The id is derived from the contents alone: two generations may share it.
+  if (assessment.binding.topology.valid() &&
+      (assessment.binding.topology != topology->id() ||
+       assessment.binding.topology_generation != topology->generation())) {
     plan.authority.deny(AuthorityDomain::Topology,
                         "assessment was bound to a different topology generation");
     plan.authority.seal();
@@ -122,7 +132,16 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
                                     std::to_string(assessment.binding.topology_generation.value()) +
                                     "|" + std::to_string(assessment.binding.signals_generation.value());
       intent.id = InterventionId::from(identity_from_bytes(canonical));
-      intent.authority = plan.authority;
+      // The budget refuses local mitigation, which is why this intent exists; the refusal does not
+      // concern the escalation itself.
+      for (const AuthorityGrant& grant : plan.authority.grants()) {
+        if (grant.domain == AuthorityDomain::MitigationBudget) continue;
+        if (grant.granted) {
+          intent.authority.grant(grant.domain, grant.reason, grant.binding);
+        } else {
+          intent.authority.deny(grant.domain, grant.reason, grant.binding);
+        }
+      }
       intent.authority.grant(AuthorityDomain::MitigationBudget, "escalation is not a local action");
       intent.authority.seal();
       plan.intents.push_back(std::move(intent));
@@ -134,7 +153,29 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
     return plan;
   }
 
+  // A saturation of unknown extent is only a candidate, but its refusal is a refusal.
+  for (const Hotspot& candidate : assessment.candidates) {
+    if (candidate.remediation == RemediationState::Suppressed) {
+      note_suppression(plan, MitigationKind::AdmissionReduction, candidate.id, candidate.suppression_reason);
+    }
+  }
+
+  // The affected share is measured against the capacity the assessment was bound to.
+  if (!assessment.hotspots.empty() &&
+      (capacity == nullptr || !capacity->built() || assessment.binding.capacity != capacity->id() ||
+       assessment.binding.capacity_generation != capacity->generation())) {
+    plan.authority.deny(AuthorityDomain::Capacity,
+                        "capacity unavailable: the affected scope share cannot be established");
+    for (const Hotspot& hotspot : assessment.hotspots) {
+      note_suppression(plan, MitigationKind::AdmissionReduction, hotspot.id,
+                       "capacity unavailable: the affected scope share cannot be established");
+    }
+    plan.authority.seal();
+    return plan;
+  }
+
   const std::uint64_t fabric_capacity = assessment.fabric_capacity_units;
+  std::uint64_t plan_units = 0;  // capacity affected by the intents emitted so far
 
   for (const Hotspot& hotspot : assessment.hotspots) {
     if (hotspot.remediation != RemediationState::Eligible) {
@@ -201,6 +242,7 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
       }
 
       IntentDraft draft;
+      bool cut = false;
       draft.kind = kind;
       draft.resources = hotspot.saturated_resources;
       if (kind == MitigationKind::FlowRelocation) {
@@ -211,10 +253,15 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
         }
         // Relocation targets are the evidence-backed healthy neighbours.
         for (const ResourceId neighbour : hotspot.healthy_neighbors) {
-          if (draft.resources.size() >= Limits::kMaxIntentAffectedResources) break;
+          if (draft.resources.size() >= Limits::kMaxIntentAffectedResources) {
+            cut = true;
+            break;
+          }
           draft.resources.push_back(neighbour);
         }
+        cut = cut || hotspot.healthy_neighbors_truncated;
         if (attribution_usable) {
+          cut = cut || hotspot.contributors_truncated;
           for (const Contributor& contributor : hotspot.contributors) {
             if (draft.flows.size() >= Limits::kMaxIntentAffectedFlows) break;
             draft.flows.push_back(contributor.flow);
@@ -233,6 +280,7 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
                            "attribution confidence below the floor: rebalance is not authorised");
           continue;
         }
+        cut = hotspot.contributors_truncated;
         for (const Contributor& contributor : hotspot.contributors) {
           if (draft.paths.size() >= Limits::kMaxIntentAffectedPaths) break;
           draft.paths.push_back(contributor.path);
@@ -253,21 +301,32 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
         }
         const std::uint32_t bounded =
             std::min<std::uint32_t>(excess, budget.max_rate_delta_ppm);
+        if (bounded == 0) {
+          note_suppression(plan, kind, hotspot.id, "the policy budget permits no rate change");
+          continue;
+        }
         draft.rate_delta_ppm = -static_cast<std::int64_t>(bounded);
         draft.rationale = "request a bounded rate/pacing reduction at the saturated scope";
       } else if (kind == MitigationKind::ResourceIsolation) {
-        bool has_drops = false;
-        for (const ResourcePressure& pressure : assessment.pressures) {
-          if (pressure.saturated && pressure.drop_units > 0) {
-            has_drops = true;
-            break;
+        // Only the resources of this hotspot that drop are degraded. Drops elsewhere in the fabric
+        // say nothing about them.
+        std::vector<ResourceId> degraded;
+        for (const ResourceId id : hotspot.saturated_resources) {
+          // Detection lists the pressures in the order of the resources.
+          const auto pressure = std::lower_bound(
+              assessment.pressures.begin(), assessment.pressures.end(), id,
+              [](const ResourcePressure& entry, ResourceId key) { return entry.resource < key; });
+          if (pressure != assessment.pressures.end() && pressure->resource == id &&
+              pressure->saturated && pressure->drop_units > 0) {
+            degraded.push_back(id);
           }
         }
-        if (!has_drops) {
+        if (degraded.empty()) {
           note_suppression(plan, kind, hotspot.id,
                            "no drop evidence on the saturated resources: isolation is not authorised");
           continue;
         }
+        draft.resources = std::move(degraded);
         draft.rationale = "isolate the degraded resource so the fabric can drain it";
       } else if (kind == MitigationKind::AdmissionReduction) {
         draft.rationale = "reduce admission within the hotspot scope only";
@@ -311,14 +370,15 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
         continue;
       }
 
-      const std::uint32_t scope_share = share_of(capacity, draft.resources, fabric_capacity);
+      const std::uint64_t scope_units = capacity_of(*capacity, draft.resources);
+      const std::uint32_t scope_share = budget_share(scope_units, fabric_capacity);
       if (scope_share > budget.max_scope_share_ppm) {
         note_suppression(plan, kind, hotspot.id,
                          "affected scope exceeds the per-intent share budget");
         continue;
       }
-      std::uint64_t projected = static_cast<std::uint64_t>(plan.plan_scope_share_ppm) +
-                                static_cast<std::uint64_t>(scope_share);
+      const std::uint64_t projected_units = sat_add(plan_units, scope_units);
+      const std::uint32_t projected = budget_share(projected_units, fabric_capacity);
       if (projected > budget.max_plan_scope_share_ppm) {
         note_suppression(plan, kind, hotspot.id,
                          "affected scope would exceed the whole-plan share budget");
@@ -332,6 +392,7 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
       intent.affected_resources = std::move(draft.resources);
       intent.affected_paths = std::move(draft.paths);
       intent.affected_flows = std::move(draft.flows);
+      intent.affected_truncated = cut;
       intent.rate_delta_ppm = draft.rate_delta_ppm;
       intent.rate_delta_bounded_ppm =
           static_cast<std::uint32_t>(intent.rate_delta_ppm < 0 ? -intent.rate_delta_ppm
@@ -361,12 +422,13 @@ InterventionPlan plan_interventions(const FabricAssessment& assessment,
       canonical.append(std::to_string(intent.rate_delta_ppm));
       intent.id = InterventionId::from(identity_from_bytes(canonical));
 
-      intent.authority = plan.authority;
+      intent.authority = hotspot.authority;  // the findings about this hotspot, not about another one
       intent.authority.grant(AuthorityDomain::MitigationBudget,
                              "intent within the per-intent and whole-plan budget");
       intent.authority.seal();
 
-      plan.plan_scope_share_ppm = static_cast<std::uint32_t>(projected);
+      plan_units = projected_units;
+      plan.plan_scope_share_ppm = projected;
       plan.intents.push_back(std::move(intent));
       emitted_for_hotspot = true;
       ++emitted_here;

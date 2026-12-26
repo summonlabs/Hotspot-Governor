@@ -31,11 +31,13 @@ class SaturationTracker {
  public:
   struct Entry {
     Millis first_saturated = kNoTime;
-    Millis last_saturated = kNoTime;
-    std::uint32_t samples = 0;
+    Millis last_saturated = kNoTime;  // evaluation that saw the newest counted sample
+    std::uint32_t samples = 0;        // distinct telemetry samples, not evaluations
+    Millis last_sample = kNoTime;     // observation time of the newest counted sample
   };
 
-  // Carries history forward for a resource that is saturated in this cycle.
+  // Carries history forward for a resource that is saturated in this cycle. A series that begins
+  // after "now" (the clock went back) is not carried.
   Entry carry(ResourceId id, Millis now) const;
 
   // Replaces the whole history with the resources saturated in this cycle.
@@ -158,7 +160,7 @@ struct FabricAssessment {
   std::string scope_reason;
 
   std::vector<Hotspot> hotspots;   // confirmed: persistent and authoritative
-  std::vector<Hotspot> candidates; // observed but not yet persistent
+  std::vector<Hotspot> candidates; // observed but not yet persistent, or of unknown scope
   std::vector<ResourcePressure> pressures;  // saturated / contradictory entries
   std::vector<SuppressedAction> suppressed;
   std::vector<Diagnostic> diagnostics;
@@ -181,6 +183,9 @@ struct FabricAssessment {
   std::size_t contradictory_count = 0;
   std::size_t stale_signal_count = 0;
   std::size_t unknown_capacity_count = 0;
+
+  // The thresholds this assessment was made with (the defaults when no policy was supplied).
+  Thresholds thresholds{};
 
   bool localization_proven = false;
   bool escalation_required = false;

@@ -37,6 +37,22 @@ LinkId link_id(ResourceId a, ResourceId b) {
   return LinkId::from_name(name);
 }
 
+// Bucket in [0, 1e6) that decides whether a resource belongs to a sparse
+// population. The default seed keeps the populations of earlier versions.
+std::uint64_t density_bucket(const char* prefix, ResourceId id, std::uint64_t seed) {
+  const std::uint64_t mixed = id.value() ^ (seed ^ SyntheticConfig{}.seed);
+  return identity_from_bytes(prefix + hex64(mixed)) % kPpmScale;
+}
+
+// ppm parts of a whole, saturating instead of wrapping.
+std::uint64_t share_of(std::uint64_t whole, std::uint32_t ppm) {
+  std::uint64_t product = 0;
+  if (mul_ok<std::uint64_t>(whole, ppm, product)) return product / kPpmScale;
+  std::uint64_t high = 0;
+  if (!mul_ok<std::uint64_t>(whole / kPpmScale, ppm, high)) return UINT64_MAX;
+  return sat_add<std::uint64_t>(high, (whole % kPpmScale) * ppm / kPpmScale);
+}
+
 }  // namespace
 
 SyntheticFabric::SyntheticFabric(SyntheticConfig config) : config_(config) {
@@ -62,6 +78,23 @@ Provenance SyntheticFabric::provenance(StreamKind stream) const {
 void SyntheticFabric::rebuild(Millis now, std::uint64_t generation) {
   now_ = now;
   generation_ = generation;
+
+  // A population beyond the bounds is refused before anything is generated.
+  const std::uint64_t resource_count =
+      static_cast<std::uint64_t>(config_.region_count) * config_.resources_per_region;
+  if (config_.region_count > Limits::kMaxRegions || resource_count > Limits::kMaxResources) {
+    topology_ = TopologySnapshot{};
+    capacity_ = CapacitySnapshot{};
+    signals_ = SignalSnapshot{};
+    paths_ = PathSnapshot{};
+    traffic_ = TrafficSnapshot{};
+    saturated_.clear();
+    healthy_.clear();
+    all_resources_.clear();
+    build_status_ =
+        Status::failure(ErrorCode::BoundExceeded, "region or resource count exceeds limit");
+    return;
+  }
 
   // --- topology -------------------------------------------------------------
   topology_ = TopologySnapshot{};
@@ -106,19 +139,20 @@ void SyntheticFabric::rebuild(Millis now, std::uint64_t generation) {
   } else {
     const std::uint32_t per_region =
         config_.resources_per_region > 1 ? config_.resources_per_region - 1 : 1;
-    for (std::uint32_t h = 0; h < config_.hotspot_count; ++h) {
+    // The placement repeats after this many hotspots; more add nothing.
+    const std::uint32_t hotspots = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        config_.hotspot_count, static_cast<std::uint64_t>(config_.region_count) * per_region));
+    for (std::uint32_t h = 0; h < hotspots; ++h) {
       const std::uint32_t region = h % config_.region_count;
       const std::uint32_t slot = h / config_.region_count;
-      const std::uint32_t index =
-          config_.hotspot_index_base + (slot * 2) % per_region;
+      const std::uint64_t index =
+          static_cast<std::uint64_t>(config_.hotspot_index_base) + (slot * 2) % per_region;
       if (index >= config_.resources_per_region) continue;
-      const ResourceId id = resource_id(region, index);
-      if (std::find(saturated_.begin(), saturated_.end(), id) == saturated_.end()) {
-        saturated_.push_back(id);
-      }
+      saturated_.push_back(resource_id(region, static_cast<std::uint32_t>(index)));
     }
   }
   std::sort(saturated_.begin(), saturated_.end());
+  saturated_.erase(std::unique(saturated_.begin(), saturated_.end()), saturated_.end());
 
   healthy_.clear();
   for (const ResourceId id : all_resources_) {
@@ -146,20 +180,16 @@ void SyntheticFabric::rebuild(Millis now, std::uint64_t generation) {
                                  ? now - static_cast<Millis>(config_.evidence_age_ms) - 600000
                                  : now - static_cast<Millis>(config_.evidence_age_ms);
   for (const ResourceId id : all_resources_) {
-    const std::uint64_t bucket = identity_from_bytes(hex64(id.value())) % kPpmScale;
+    const std::uint64_t bucket = density_bucket("", id, config_.seed);
     if (bucket >= config_.evidence_density_ppm) continue;
     const bool is_saturated = std::binary_search(saturated_.begin(), saturated_.end(), id);
     ResourceSignals& record = signals_.add(id);
     record.utilized_units =
-        (static_cast<std::uint64_t>(is_saturated ? config_.saturated_utilization_ppm
-                                                 : config_.healthy_utilization_ppm) *
-         config_.capacity_units) /
-        kPpmScale;
+        share_of(config_.capacity_units, is_saturated ? config_.saturated_utilization_ppm
+                                                      : config_.healthy_utilization_ppm);
     record.queue_depth_units =
-        (static_cast<std::uint64_t>(is_saturated ? config_.saturated_queue_ppm
-                                                 : config_.healthy_queue_ppm) *
-         config_.queue_limit_units) /
-        kPpmScale;
+        share_of(config_.queue_limit_units,
+                 is_saturated ? config_.saturated_queue_ppm : config_.healthy_queue_ppm);
     record.buffer_used_bytes = 0;
     record.offered_bps =
         is_saturated ? config_.saturated_demand_bps : config_.healthy_demand_bps;
@@ -187,9 +217,14 @@ void SyntheticFabric::rebuild(Millis now, std::uint64_t generation) {
   traffic_ = TrafficSnapshot{};
   std::vector<std::pair<PathId, std::uint64_t>> demands;
   for (const ResourceId id : all_resources_) {
-    if (paths_.size() + config_.path_fan_in > Limits::kMaxPaths) break;
-    const std::uint64_t bucket = identity_from_bytes(std::string("p") + hex64(id.value())) % kPpmScale;
+    const std::uint64_t bucket = density_bucket("p", id, config_.seed);
     if (bucket >= config_.path_resource_density_ppm) continue;
+    if (paths_.size() + config_.path_fan_in > Limits::kMaxPaths) {
+      if (build_status_.ok()) {
+        build_status_ = Status::failure(ErrorCode::BoundExceeded, "path count exceeds limit");
+      }
+      break;
+    }
     const bool is_saturated = std::binary_search(saturated_.begin(), saturated_.end(), id);
     for (std::uint32_t k = 0; k < config_.path_fan_in; ++k) {
       const std::string name = "path-" + hex64(id.value()) + "-" + std::to_string(k);
@@ -224,7 +259,6 @@ void SyntheticFabric::rebuild(Millis now, std::uint64_t generation) {
   traffic_.set_path_generation(PathGeneration::from(generation));
   traffic_.set_provenance(provenance(StreamKind::Traffic));
   if (build_status_.ok()) build_status_ = traffic_.build();
-
 }
 
 PolicySnapshot SyntheticFabric::policy(Millis now) const {

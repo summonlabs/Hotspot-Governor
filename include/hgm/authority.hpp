@@ -12,6 +12,10 @@
 
 namespace hgm {
 
+// One domain is named after a type of this namespace, so the enumeration is declared in a scope of
+// its own; it stays a member of hgm.
+inline namespace authority_domains {
+
 enum class AuthorityDomain : std::uint8_t {
   CoordinatorEpoch = 0,
   BootIncarnation = 1,
@@ -26,6 +30,8 @@ enum class AuthorityDomain : std::uint8_t {
   Persistence = 10,
   MitigationBudget = 11,
 };
+
+}  // inline namespace authority_domains
 
 std::string_view to_string(AuthorityDomain domain) noexcept;
 

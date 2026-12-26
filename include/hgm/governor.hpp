@@ -64,6 +64,9 @@ struct PublisherState {
   // Monotonic generation per authoritative stream, so one publisher may own
   // several streams without their counters interfering.
   std::array<std::uint64_t, kStreamCount> stream_generations{};
+  // The generation inside the last admitted payload of each stream. This is the
+  // one that later evidence binds, so it may not go back either.
+  std::array<std::uint64_t, kStreamCount> payload_generations{};
   Millis first_seen = kNoTime;
   Millis last_seen = kNoTime;
   Millis died_at = kNoTime;
@@ -95,7 +98,10 @@ class Governor {
   // --- lifecycle ------------------------------------------------------------
 
   // Opens the durable store when configured and recovers committed history.
-  // Live authority is never restored.
+  // Live authority is never restored. The advanced epoch is prepared here and
+  // saved by the first call that uses it, before it counts. A store that is
+  // damaged, unreadable or of another version is a failure: no epoch is
+  // installed and the files stay as they are.
   Status recover(Millis now);
 
   Status start_workers();
@@ -112,8 +118,14 @@ class Governor {
   Status register_publisher(const HelloPayload& hello, Millis now, WelcomePayload& welcome);
 
   // Records that a publisher is gone. Its authority is revoked immediately;
-  // its evidence ages out under the policy freshness rules.
+  // its evidence ages out under the policy freshness rules. A failure to save
+  // the record is returned, but the authority is revoked all the same.
   Status note_publisher_death(PublisherId publisher, Millis now);
+
+  // The same for one incarnation. When a newer incarnation has fenced it in the
+  // meantime there is nothing left to revoke, and the newer one is not touched.
+  Status note_publisher_death(PublisherId publisher, Incarnation incarnation, BootId boot,
+                              Millis now);
 
   // --- evidence -------------------------------------------------------------
 
@@ -155,9 +167,15 @@ class Governor {
     std::optional<PolicySnapshot> policy;
   };
 
-  // Validates that a snapshot's references exist in the live topology
-  // generation. Runs once per admitted frame rather than once per evaluation.
-  Status verify_references_locked() const;
+  // Checks the installed evidence against a topology that has just become live
+  // and stamps what resolves. Evidence that does not resolve loses its stamp, so
+  // detection checks and refuses it again.
+  void verify_installed_locked();
+  // Whether every publisher of the installed evidence is still alive.
+  AuthorityGrant publisher_authority_locked() const;
+  Status lose_publisher_locked(PublisherState& state, Millis now);
+  // Saves the epoch that recover() prepared, unless that has happened already.
+  Status save_epoch_locked(Millis now);
 
   PublisherState* find_publisher(PublisherId id);
   const PublisherState* find_publisher(PublisherId id) const;
@@ -176,6 +194,10 @@ class Governor {
   Metrics metrics_{};
   DurableState durable_{};
   RecoveredState recovery_{};
+  // Evaluations of earlier runs; the engine counts those of this one.
+  std::uint64_t recovered_evaluations_ = 0;
+  // The epoch was advanced by recover() and is not in the store yet.
+  bool epoch_unsaved_ = false;
   // Verification stamp: which topology generation the installed snapshots were
   // checked against, and which snapshot identities were checked.
   TopologyId verified_topology_{};

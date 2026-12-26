@@ -33,6 +33,10 @@ Status TrafficSnapshot::build() {
     if (!record.path.valid()) {
       return Status::failure(ErrorCode::InvalidArgument, "traffic record names path id 0");
     }
+    if (record.quality > TelemetryQuality::Healthy) {
+      return Status::failure(ErrorCode::InvalidArgument,
+                             "undefined telemetry quality for path " + record.path.hex());
+    }
     if (i > 0 && record.path == records_[i - 1].path && record.flow == records_[i - 1].flow) {
       return Status::failure(ErrorCode::InvalidArgument,
                              "duplicate traffic record for path " + record.path.hex());

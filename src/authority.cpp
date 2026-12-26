@@ -57,17 +57,16 @@ void AuthorityVector::seal() {
   std::stable_sort(grants_.begin(), grants_.end(), [](const AuthorityGrant& a, const AuthorityGrant& b) {
     return static_cast<std::uint8_t>(a.domain) < static_cast<std::uint8_t>(b.domain);
   });
-  // Keep the first occurrence of each domain so the vector stays a function of
-  // the domain set.
-  // One entry per domain: the last finding wins, so the rendered vector states
-  // the effective authority rather than the first thing that happened.
+  // One entry per domain: the last finding wins, except that a grant never
+  // replaces a refusal. The sealed vector therefore answers exactly what the
+  // single findings answered before.
   std::vector<AuthorityGrant> deduped;
   deduped.reserve(std::min(grants_.size(), Limits::kMaxAuthorityGrants));
   for (const AuthorityGrant& grant : grants_) {
     bool replaced = false;
     for (AuthorityGrant& kept : deduped) {
       if (kept.domain == grant.domain) {
-        kept = grant;
+        if (kept.granted || !grant.granted) kept = grant;
         replaced = true;
         break;
       }

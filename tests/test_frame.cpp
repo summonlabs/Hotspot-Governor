@@ -27,7 +27,7 @@ FrameHeader round_trip_header(const FrameHeader& header) {
 void recompute_header_crc(std::vector<std::byte>& bytes) {
   const std::uint64_t crc = crc64(std::span<const std::byte>(bytes.data(), kFrameHeaderBytes - 8));
   for (int i = 0; i < 8; ++i) {
-    bytes[static_cast<std::size_t>(kFrameHeaderBytes - 8 + i)] =
+    bytes[kFrameHeaderBytes - 8 + static_cast<std::size_t>(i)] =
         static_cast<std::byte>((crc >> (8 * i)) & 0xFFull);
   }
 }

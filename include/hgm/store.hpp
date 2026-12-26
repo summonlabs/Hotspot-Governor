@@ -101,10 +101,13 @@ class Store {
 
   // validate -> journal records -> fsync -> snapshot -> atomic replace ->
   // journal reset. Returns a failure without acknowledging when any step is
-  // not durable.
+  // not durable; a commit that fails before the replace takes its journal
+  // records back. A snapshot that exists but could not be read is never
+  // replaced, and an epoch the store already holds is never lowered.
   Status commit(const DurableState& state, const std::vector<JournalRecord>& records);
 
-  // Reads the snapshot and replays the journal on top of it.
+  // Reads the snapshot and replays the journal on top of it. A file that
+  // cannot be examined or read is a failure, not a fresh boot.
   Result<RecoveredState> recover();
 
   bool opened() const noexcept { return opened_; }
@@ -118,12 +121,15 @@ class Store {
 
  private:
   Status write_snapshot(const DurableState& state);
+  Status fold_journal();
   Result<DurableState> read_snapshot(std::uint64_t& bytes_out, std::uint64_t& discarded_tail);
 
   StoreConfig config_;
   std::filesystem::path snapshot_path_;
   std::filesystem::path snapshot_temp_path_;
   Journal journal_;
+  Status snapshot_status_ = Status::success();  // why the snapshot found by open() must stay
+  CoordinatorEpoch highest_epoch_{};
   bool opened_ = false;
 };
 

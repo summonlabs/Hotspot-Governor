@@ -159,7 +159,7 @@ HGM_TEST(transport, an_oversized_declared_payload_is_refused_before_allocation) 
   {
     const std::uint64_t crc = crc64(std::span<const std::byte>(forged.data(), kFrameHeaderBytes - 8));
     for (int i = 0; i < 8; ++i) {
-      forged[static_cast<std::size_t>(kFrameHeaderBytes - 8 + i)] =
+      forged[kFrameHeaderBytes - 8 + static_cast<std::size_t>(i)] =
           static_cast<std::byte>((crc >> (8 * i)) & 0xFFull);
     }
   }

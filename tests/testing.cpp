@@ -26,12 +26,13 @@ void check(bool condition, const char* expression, const char* file, int line) {
   if (!condition) fail(std::string("check failed: ") + expression, file, line);
 }
 
-int run_all(const std::string& suite_filter) {
+int run_all(const std::string& suite_filter, const std::string& case_filter) {
   std::size_t passed = 0;
   std::size_t failed = 0;
   std::vector<std::string> failures;
   for (const TestCase& test : registry()) {
     if (!suite_filter.empty() && test.suite != suite_filter) continue;
+    if (!case_filter.empty() && test.suite + "." + test.name != case_filter) continue;
     try {
       test.body();
       ++passed;
@@ -52,7 +53,7 @@ int run_all(const std::string& suite_filter) {
     std::printf("failure: %s\n", entry.c_str());
   }
   std::fflush(stdout);
-  return failed == 0 ? 0 : 1;
+  return failed == 0 && passed != 0 ? 0 : 1;
 }
 
 }  // namespace hgmtest

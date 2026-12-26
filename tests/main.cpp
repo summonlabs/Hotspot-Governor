@@ -7,11 +7,14 @@
 
 int main(int argc, char** argv) {
   std::string suite;
+  std::string single;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--suite" && i + 1 < argc) {
       suite = argv[++i];
+    } else if (arg == "--case" && i + 1 < argc) {
+      single = argv[++i];
     }
   }
-  return hgmtest::run_all(suite);
+  return hgmtest::run_all(suite, single);
 }
